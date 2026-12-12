@@ -1,0 +1,33 @@
+From 1b713825cdeccfd6e34796f35f73cb7095aeebb0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 14:12:43 +0000
+Subject: [PATCH 2/4] [vulkan] Fence fallback: wake every waiter when a GPU
+ tick completes
+
+Without timeline semaphores (always the case on Turnip) MasterSemaphore
+waits with gpu_tick.wait() and the fence thread woke only one waiter.
+Any other thread waiting for the same or an earlier tick slept until the
+next submission finished.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/video_core/renderer_vulkan/vk_master_semaphore.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/video_core/renderer_vulkan/vk_master_semaphore.cpp b/src/video_core/renderer_vulkan/vk_master_semaphore.cpp
+index be5a1144c..dbad3c6a8 100644
+--- a/src/video_core/renderer_vulkan/vk_master_semaphore.cpp
++++ b/src/video_core/renderer_vulkan/vk_master_semaphore.cpp
+@@ -353,7 +353,8 @@ void MasterSemaphore::WaitThread(std::stop_token token) {
+             free_queue.push_front(std::move(fence));
+             gpu_tick.store(host_tick, std::memory_order_release);
+         }
+-        gpu_tick.notify_one();
++        // Several threads (GPU thread, present thread, caches) can wait on the same tick.
++        gpu_tick.notify_all();
+     }
+ }
+ 
+-- 
+2.43.0
+

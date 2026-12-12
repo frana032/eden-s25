@@ -1,0 +1,42 @@
+From 744c38072b2c886794091a68ff79b310c042019b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 14:13:17 +0000
+Subject: [PATCH] [vulkan] Experiment: let Turnip use host conditional
+ rendering again
+
+Turnip implements VK_EXT_conditional_rendering, so the GPU can skip draws
+the game hides behind occlusion queries instead of running all of them.
+Turnip has been excluded since the yuzu days, together with the ARM and
+proprietary Qualcomm drivers, without a recorded Turnip-specific bug; the
+driver has changed a lot since. Test build only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/video_core/renderer_vulkan/vk_query_cache.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/video_core/renderer_vulkan/vk_query_cache.cpp b/src/video_core/renderer_vulkan/vk_query_cache.cpp
+index f63c924e3..c133e87d9 100644
+--- a/src/video_core/renderer_vulkan/vk_query_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_query_cache.cpp
+@@ -237,7 +237,7 @@ public:
+         PauseCounter();
+         const auto driver_id = device.GetDriverID();
+         if (driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY ||
+-            driver_id == VK_DRIVER_ID_ARM_PROPRIETARY || driver_id == VK_DRIVER_ID_MESA_TURNIP) {
++            driver_id == VK_DRIVER_ID_ARM_PROPRIETARY) {
+             pending_sync.clear();
+             sync_values_stash.clear();
+             return;
+@@ -1519,7 +1519,7 @@ bool QueryCacheRuntime::HostConditionalRenderingCompareValues(VideoCommon::Looku
+     auto driver_id = impl->device.GetDriverID();
+     const bool is_gpu_high = Settings::IsGPULevelHigh();
+ 
+-    if ((!is_gpu_high && driver_id == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS) || driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY || driver_id == VK_DRIVER_ID_ARM_PROPRIETARY || driver_id == VK_DRIVER_ID_MESA_TURNIP) {
++    if ((!is_gpu_high && driver_id == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS) || driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY || driver_id == VK_DRIVER_ID_ARM_PROPRIETARY) {
+         EndHostConditionalRendering();
+         return true;
+     }
+-- 
+2.43.0
+

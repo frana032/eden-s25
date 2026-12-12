@@ -1,0 +1,107 @@
+From 9ef4f008637e4950124eac6142ad30887aaf9d8f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 14:12:42 +0000
+Subject: [PATCH 1/4] [android] ADPF: report the busiest thread's CPU time for
+ on-time frames
+
+The Render hint session was fed the wall-clock frame interval. With the
+frame rate locked to vsync that interval always equals the target, so the
+power HAL never sees headroom and never lets the CPU clocks drop. For
+frames that arrive on time, report the largest per-thread CPU time of the
+session threads since the previous report instead; late frames still
+report the interval so the boost still happens when it is needed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/common/adpf.cpp | 56 ++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 53 insertions(+), 3 deletions(-)
+
+diff --git a/src/common/adpf.cpp b/src/common/adpf.cpp
+index 8fa299617..dc62cbfb3 100644
+--- a/src/common/adpf.cpp
++++ b/src/common/adpf.cpp
+@@ -13,6 +13,7 @@
+ #include <vector>
+ 
+ #include <dlfcn.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ #include "common/logging.h"
+@@ -106,6 +107,45 @@ constexpr s64 MAX_REPORTED_TARGETS = 4;
+ std::atomic<s64> g_target_ns{DEFAULT_TARGET.count()};
+ thread_local std::chrono::steady_clock::time_point t_last_frame{};
+ 
++// CPU time consumed by each Render-session thread at the previous report, keyed by tid.
++// Only touched with g_mutex held.
++std::vector<std::pair<pid_t, s64>> g_last_cpu_ns;
++
++// Per-thread CPU clock of another thread in this process (Linux MAKE_THREAD_CPUCLOCK with
++// CPUCLOCK_SCHED). Returns -1 if the thread is gone.
++s64 ThreadCpuTimeNs(pid_t tid) {
++    const clockid_t clock = static_cast<clockid_t>((~static_cast<unsigned>(tid) << 3) | 6);
++    timespec ts{};
++    if (clock_gettime(clock, &ts) != 0) {
++        return -1;
++    }
++    return static_cast<s64>(ts.tv_sec) * 1'000'000'000LL + ts.tv_nsec;
++}
++
++// Longest CPU time any Render-session thread used since the previous report. This is the
++// work on the critical path; the frame interval itself also contains the time the threads
++// spent asleep waiting for vsync, the speed limiter or the GPU.
++s64 BusiestThreadCpuNsLocked(const std::vector<pid_t>& threads) {
++    s64 busiest = 0;
++    std::vector<std::pair<pid_t, s64>> now;
++    now.reserve(threads.size());
++    for (const pid_t tid : threads) {
++        const s64 cpu = ThreadCpuTimeNs(tid);
++        if (cpu < 0) {
++            continue;
++        }
++        now.emplace_back(tid, cpu);
++        for (const auto& [old_tid, old_cpu] : g_last_cpu_ns) {
++            if (old_tid == tid) {
++                busiest = (std::max)(busiest, cpu - old_cpu);
++                break;
++            }
++        }
++    }
++    g_last_cpu_ns = std::move(now);
++    return busiest;
++}
++
+ SessionState& StateOf(Session session) {
+     return g_sessions[static_cast<size_t>(session)];
+ }
+@@ -268,14 +308,24 @@ void ReportFrameInterval() {
+         return;
+     }
+ 
+-    const s64 ceiling = g_target_ns.load(std::memory_order_relaxed) * MAX_REPORTED_TARGETS;
++    const s64 target = g_target_ns.load(std::memory_order_relaxed);
++    const s64 ceiling = target * MAX_REPORTED_TARGETS;
+     actual = (std::min)(actual, ceiling);
+ 
+     std::scoped_lock lock{g_mutex};
+     SessionState& state = StateOf(Session::Render);
+-    if (state.handle != nullptr) {
+-        api.report_actual(state.handle, actual);
++    if (state.handle == nullptr) {
++        return;
++    }
++    // When the frame arrived on time, the interval is just the vsync period and says nothing
++    // about how much headroom there was, so the hint would never let the clocks come down.
++    // Report the busiest thread's CPU time instead. A late frame keeps reporting the interval,
++    // so the boost still kicks in when the game can't keep up.
++    const s64 busiest = BusiestThreadCpuNsLocked(state.threads);
++    if (busiest > 0 && actual <= target + target / 50) {
++        actual = (std::min)(busiest, actual);
+     }
++    api.report_actual(state.handle, actual);
+ }
+ 
+ void Shutdown() {
+-- 
+2.43.0
+

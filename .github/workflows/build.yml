@@ -1,0 +1,82 @@
+# Workflow del repository privato frana032/eden-s25.
+# Struttura del repository previsto:
+#   patches/*.patch          serie principale (0001-0004)
+#   patches-prova/*.patch    esperimenti, applicati solo se richiesto
+#   .github/workflows/build.yml  (questo file)
+#
+# Avvio: scheda Actions -> "Build Eden S25" -> Run workflow.
+# Esce un APK "Eden S25" (pacchetto dev.eden.eden_emulator.s25) che si installa
+# accanto all'Eden ufficiale. Firmato con la chiave di debug di Eden.
+
+name: Build Eden S25
+
+on:
+  workflow_dispatch:
+    inputs:
+      eden_ref:
+        description: "Commit o ramo del mirror di Eden (vuoto = master di oggi)"
+        required: false
+        default: "master"
+      prova:
+        description: "Applica anche le patch sperimentali (patches-prova)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Patch di questo repository
+        uses: actions/checkout@v4
+        with:
+          path: s25
+
+      - name: Sorgente di Eden
+        uses: actions/checkout@v4
+        with:
+          repository: eden-emulator/mirror
+          ref: ${{ inputs.eden_ref }}
+          path: eden
+          fetch-depth: 0
+
+      - name: Applica le patch
+        working-directory: eden
+        run: |
+          git config user.name ci && git config user.email ci@localhost
+          echo "EDEN_SHA=$(git rev-parse --short=10 HEAD)" >> "$GITHUB_ENV"
+          git am --3way ../s25/patches/*.patch
+          if [ "${{ inputs.prova }}" = "true" ]; then
+            git am --3way ../s25/patches-prova/*.patch
+          fi
+
+      - name: Libera spazio sul disco
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: NDK richiesto da Eden
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;30.0.16248370" "platforms;android-36" > /dev/null
+
+      - name: Compila (flavor standard, Release)
+        working-directory: eden
+        run: .ci/android/build.sh -t standard -b Release
+
+      - name: Pubblica la release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="s25-${EDEN_SHA}-r${{ github.run_number }}"
+          [ "${{ inputs.prova }}" = "true" ] && TAG="${TAG}-prova"
+          ls eden/artifacts
+          gh release create "$TAG" eden/artifacts/*.apk \
+            --repo "$GITHUB_REPOSITORY" --title "$TAG" \
+            --notes "Eden ${EDEN_SHA} + patch S25. Prova: ${{ inputs.prova }}" \
+            $([ "${{ inputs.prova }}" = "true" ] && echo --prerelease)

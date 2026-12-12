@@ -1,0 +1,35 @@
+From e56cdb166feb8789ba7da72de5edcc96fbae1be8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 14:14:02 +0000
+Subject: [PATCH 4/4] [android] Personal build: install as Eden S25 next to the
+ official app
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/android/app/build.gradle.kts | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/android/app/build.gradle.kts b/src/android/app/build.gradle.kts
+index 984414a00..7293304a4 100644
+--- a/src/android/app/build.gradle.kts
++++ b/src/android/app/build.gradle.kts
+@@ -182,12 +182,14 @@ android {
+     flavorDimensions.add("version")
+     productFlavors {
+         create("mainline") {
+-            manifestPlaceholders += mapOf("appNameBase" to "Eden")
++            manifestPlaceholders += mapOf("appNameBase" to "Eden S25")
+             dimension = "version"
+             isDefault = true
+             minSdk = 33
++            // Installs next to the official Eden instead of replacing it.
++            applicationIdSuffix = ".s25"
+ 
+-            resValue("string", "app_name_suffixed", "Eden")
++            resValue("string", "app_name_suffixed", "Eden S25")
+ 
+             ndk {
+                 abiFilters += listOf("arm64-v8a")
+-- 
+2.43.0
+
