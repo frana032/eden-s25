@@ -53,8 +53,12 @@ jobs:
             git am --3way ../s25/patches-prova/*.patch
           fi
 
-      - name: Libera spazio sul disco
-        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost
+      - name: Libera spazio e installa glslangValidator
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq glslang-tools
+          glslangValidator --version | head -1
 
       - uses: actions/setup-java@v4
         with:
