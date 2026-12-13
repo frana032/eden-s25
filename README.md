@@ -2,7 +2,7 @@
 
 Patch personali per Eden (emulatore Switch) sul Galaxy S25 (Adreno 830, driver Turnip).
 
-- `patches/`: serie principale, applicata sempre (ADPF, attesa GPU, SGSR a 8 bit, app "Eden S25").
+- `patches/`: serie principale, applicata sempre: 0001-0004 mie (ADPF, attesa GPU, SGSR a 8 bit, app "Eden S25"), 0005-0010 prese da Lemon, 0011 da Lemon adattata.
 - `patches-prova/`: esperimenti, applicati solo se scegli "prova" nella build.
 - `ANALISI.md`: cosa fa ogni patch, guadagno stimato e rischi.
 

@@ -1,7 +1,7 @@
-From a87bd91eaa2b761a444198f2431929ee45e367f5 Mon Sep 17 00:00:00 2001
+From dd2d06bf6a31bc0bd69a040880185ff89dba1c7d Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 12 Dec 2026 14:13:08 +0000
-Subject: [PATCH 3/4] [vulkan] SGSR: keep the output image in RGBA8
+Subject: [PATCH 03/11] SGSR: keep the output image in RGBA8
 
 The SGSR output is sampled 1:1 by the window adapt pass, which writes an
 8-bit UNORM frame, so RGBA16F only doubled the full-screen write and read
@@ -13,7 +13,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 7 insertions(+), 3 deletions(-)
 
 diff --git a/src/video_core/renderer_vulkan/present/sgsr.cpp b/src/video_core/renderer_vulkan/present/sgsr.cpp
-index fa37225e4..d47fbc76c 100644
+index fa37225e43..d47fbc76ca 100644
 --- a/src/video_core/renderer_vulkan/present/sgsr.cpp
 +++ b/src/video_core/renderer_vulkan/present/sgsr.cpp
 @@ -21,6 +21,10 @@ namespace Vulkan {

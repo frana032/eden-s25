@@ -1,0 +1,78 @@
+From 12c9cccf64af7f61885c66298287b70679cb2ed0 Mon Sep 17 00:00:00 2001
+From: frana032-build <ci@localhost>
+Date: Sun, 13 Dec 2026 06:49:14 +0000
+Subject: [PATCH 11/11] GPU: don't drain the host GPU for a fence acquire whose
+ value was already reached
+
+Ported from Lemon (23a93b038c), the puller part only; Eden's fence behavior
+setting stays. A fence acquire in the command stream drains the host GPU.
+When the guest syncpoint already reached the value, the work that reaches it
+is ahead in the same host queue, so the drain only stalls the GPU thread.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/video_core/engines/puller.cpp         | 16 ++++++++++++++--
+ src/video_core/host1x/syncpoint_manager.h |  3 ++-
+ 2 files changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/src/video_core/engines/puller.cpp b/src/video_core/engines/puller.cpp
+index 2129d04b37..b1d85520e0 100644
+--- a/src/video_core/engines/puller.cpp
++++ b/src/video_core/engines/puller.cpp
+@@ -17,6 +17,8 @@
+ #include "video_core/engines/maxwell_dma.h"
+ #include "video_core/engines/puller.h"
+ #include "video_core/gpu.h"
++#include "video_core/host1x/host1x.h"
++#include "video_core/host1x/syncpoint_manager.h"
+ #include "video_core/memory_manager.h"
+ #include "video_core/rasterizer_interface.h"
+ 
+@@ -65,11 +67,21 @@ void Puller::ProcessBindMethod(DmaPusher& dma_pusher, const MethodCall& method_c
+ 
+ void Puller::ProcessFenceActionMethod(DmaPusher& dma_pusher) {
+     switch (regs.fence_action.op) {
+-    case Puller::FenceOperation::Acquire:
++    case Puller::FenceOperation::Acquire: {
+         // UNIMPLEMENTED_MSG("Channel Scheduling pending.");
+         // WaitFence(regs.fence_action.syncpoint_id, regs.fence_value);
+-        dma_pusher.rasterizer->ReleaseFences();
++        // The guest syncpoint only moves when this GPU stream (or host1x, synchronously) increments
++        // it. If it already reached the value, the work that reaches it is ahead of us in the same
++        // host queue, so draining the host GPU here only stalls (Lemon measured 140-280 ms of
++        // blocked GPU thread every second in Garfield).
++        const u32 syncpoint_id = regs.fence_action.syncpoint_id;
++        const auto& syncpoints = dma_pusher.system.Host1x().GetSyncpointManager();
++        if (syncpoint_id >= Tegra::Host1x::SyncpointManager::NUM_MAX_SYNCPOINTS ||
++            !syncpoints.IsReadyGuest(syncpoint_id, regs.fence_value)) {
++            dma_pusher.rasterizer->ReleaseFences();
++        }
+         break;
++    }
+     case Puller::FenceOperation::Increment:
+         dma_pusher.rasterizer->SignalSyncPoint(regs.fence_action.syncpoint_id);
+         break;
+diff --git a/src/video_core/host1x/syncpoint_manager.h b/src/video_core/host1x/syncpoint_manager.h
+index 847ed20c8d..874478480d 100644
+--- a/src/video_core/host1x/syncpoint_manager.h
++++ b/src/video_core/host1x/syncpoint_manager.h
+@@ -58,6 +58,8 @@ public:
+ 
+     void WaitHost(u32 syncpoint_id, u32 expected_value);
+ 
++    static constexpr size_t NUM_MAX_SYNCPOINTS = 192;
++
+     bool IsReadyGuest(u32 syncpoint_id, u32 expected_value) const {
+         return syncpoints_guest[syncpoint_id].load(std::memory_order_acquire) >= expected_value;
+     }
+@@ -78,7 +80,6 @@ private:
+ 
+     void Wait(std::atomic<u32>& syncpoint, std::condition_variable& wait_cv, u32 expected_value);
+ 
+-    static constexpr size_t NUM_MAX_SYNCPOINTS = 192;
+ 
+     std::array<std::atomic<u32>, NUM_MAX_SYNCPOINTS> syncpoints_guest{};
+     std::array<std::atomic<u32>, NUM_MAX_SYNCPOINTS> syncpoints_host{};
+-- 
+2.43.0
+

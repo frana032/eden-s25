@@ -1,0 +1,88 @@
+From 30f406e39fc33224e6148a03554bab7479ed0444 Mon Sep 17 00:00:00 2001
+From: BitRanger <240582311+BitRanger404@users.noreply.github.com>
+Date: Tue, 3 Nov 2026 02:21:05 +0000
+Subject: [PATCH 07/11] Texture cache: don't mark the depth buffer modified by
+ draws that can't write it
+
+Every draw marked the bound depth/stencil image as GPU-modified, whether or not
+the draw could write to it. When a shader samples the depth buffer it is drawing
+with, through a texture whose size differs slightly from the render target (a
+dynamic resolution width that isn't a multiple of the 16-pixel block), the
+texture is a separate image aliasing the depth buffer. The new modification tick
+then made SynchronizeAliases copy the depth buffer into it again before every
+draw, ending the render pass each time.
+
+Only mark the depth buffer modified for clears and for draws with depth writes
+or stencil writes enabled. Draws that only test or sample depth now leave it,
+and its aliases stay in sync after one copy.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit eafea105e854d1af544497bcec2f574b1c4b44f2)
+---
+ src/video_core/texture_cache/texture_cache.h  | 19 +++++++++++++++++--
+ .../texture_cache/texture_cache_base.h        |  5 +++++
+ 2 files changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/texture_cache/texture_cache.h
+index 130f2c6775..f9750384fa 100644
+--- a/src/video_core/texture_cache/texture_cache.h
++++ b/src/video_core/texture_cache/texture_cache.h
+@@ -470,7 +470,8 @@ void TextureCache<P>::UpdateRenderTargets(bool is_clear) {
+             PrepareImageView(color_buffer_id, true, is_clear && IsFullClear(color_buffer_id));
+         }
+         const ImageViewId depth_buffer_id = render_targets.depth_buffer_id;
+-        PrepareImageView(depth_buffer_id, true, is_clear && IsFullClear(depth_buffer_id));
++        PrepareImageView(depth_buffer_id, is_clear || IsDepthStencilWritable(),
++                         is_clear && IsFullClear(depth_buffer_id));
+         return;
+     }
+ 
+@@ -488,7 +489,8 @@ void TextureCache<P>::UpdateRenderTargets(bool is_clear) {
+     }
+     const ImageViewId depth_buffer_id = render_targets.depth_buffer_id;
+ 
+-    PrepareImageView(depth_buffer_id, true, is_clear && IsFullClear(depth_buffer_id));
++    PrepareImageView(depth_buffer_id, is_clear || IsDepthStencilWritable(),
++                     is_clear && IsFullClear(depth_buffer_id));
+ 
+     rt_active_mask = 0;
+     rt_image_id = {};
+@@ -2759,6 +2761,19 @@ std::pair<FramebufferId, ImageViewId> TextureCache<P>::RenderTargetFromImage(
+     return {framebuffer_id, view_id};
+ }
+ 
++template <class P>
++bool TextureCache<P>::IsDepthStencilWritable() const {
++    const auto& regs = maxwell3d->regs;
++    if (regs.depth_write_enabled != 0) {
++        return true;
++    }
++    if (regs.stencil_enable == 0) {
++        return false;
++    }
++    return regs.stencil_front_mask != 0 ||
++           (regs.stencil_two_side_enable != 0 && regs.stencil_back_mask != 0);
++}
++
+ template <class P>
+ bool TextureCache<P>::IsFullClear(ImageViewId id) {
+     if (!id) {
+diff --git a/src/video_core/texture_cache/texture_cache_base.h b/src/video_core/texture_cache/texture_cache_base.h
+index 5012fde4ad..7fb1a9e38e 100644
+--- a/src/video_core/texture_cache/texture_cache_base.h
++++ b/src/video_core/texture_cache/texture_cache_base.h
+@@ -420,6 +420,11 @@ private:
+     /// Returns true if the current clear parameters clear the whole image of a given image view
+     [[nodiscard]] bool IsFullClear(ImageViewId id);
+ 
++    /// Returns true if the current draw state can write the bound depth/stencil buffer. A draw
++    /// that can't (depth writes off, no stencil writes) leaves it unmodified, so images aliasing
++    /// it, like a texture sampling it at a slightly different size, don't need copying again.
++    [[nodiscard]] bool IsDepthStencilWritable() const;
++
+     [[nodiscard]] std::pair<u32, u32> PrepareDmaImage(ImageId dst_id, GPUVAddr base_addr,
+                                                       bool mark_as_modified);
+ 
+-- 
+2.43.0
+

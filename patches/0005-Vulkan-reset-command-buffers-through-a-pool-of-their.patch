@@ -1,0 +1,109 @@
+From 3635a184a419da5fc4abc8496398baa7f7601536 Mon Sep 17 00:00:00 2001
+From: Ghael-V <ghael_v@outlook.es>
+Date: Mon, 5 Oct 2026 20:59:51 +0200
+Subject: [PATCH 05/11] Vulkan: reset command buffers through a pool of their
+ own
+
+Command pools were created with RESET_COMMAND_BUFFER and buffers were reset
+implicitly by vkBeginCommandBuffer. On Qualcomm's driver that frees all of the
+buffer's memory (scudo free + madvise back to the OS) and the next recording
+allocates it again with a calloc on every render pass begin and end.
+
+Each command buffer now has a VkCommandPool of its own without that flag, and
+the pool is reset with no RELEASE_RESOURCES when the buffer is committed again,
+so the driver may keep its memory.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 40684a1faf4e948c64a7ed473d3f694e0b6db139)
+---
+ .../renderer_vulkan/vk_command_pool.cpp       | 31 ++++++++++---------
+ .../vulkan_common/vulkan_wrapper.cpp          |  1 +
+ src/video_core/vulkan_common/vulkan_wrapper.h |  7 +++++
+ 3 files changed, 25 insertions(+), 14 deletions(-)
+
+diff --git a/src/video_core/renderer_vulkan/vk_command_pool.cpp b/src/video_core/renderer_vulkan/vk_command_pool.cpp
+index d0dbf7ca54..6eaf5d7232 100644
+--- a/src/video_core/renderer_vulkan/vk_command_pool.cpp
++++ b/src/video_core/renderer_vulkan/vk_command_pool.cpp
+@@ -22,24 +22,27 @@ CommandPool::CommandPool(MasterSemaphore& master_semaphore_, const Device& devic
+ CommandPool::~CommandPool() = default;
+ 
+ void CommandPool::Allocate(size_t begin, size_t end) {
+-    // Command buffers are going to be committed, recorded, executed every single usage cycle.
+-    // They are also going to be reset when committed.
+-    Pool& pool = pools.emplace_back();
+-    pool.handle = device.GetLogical().CreateCommandPool({
+-        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+-        .pNext = nullptr,
+-        .flags =
+-            VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+-        .queueFamilyIndex = device.GetGraphicsFamily(),
+-    });
+-    pool.cmdbufs = pool.handle.Allocate(COMMAND_BUFFER_POOL_SIZE);
++    // Command buffers are committed, recorded and executed every single usage cycle. Each one has
++    // a pool of its own, reset as a whole when the buffer is committed again: an implicit
++    // per-buffer reset (vkBeginCommandBuffer on a RESET_COMMAND_BUFFER pool) made Qualcomm's
++    // driver free all of the buffer's memory and allocate it again during the next recording.
++    for (size_t i = begin; i < end; ++i) {
++        Pool& pool = pools.emplace_back();
++        pool.handle = device.GetLogical().CreateCommandPool({
++            .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
++            .pNext = nullptr,
++            .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
++            .queueFamilyIndex = device.GetGraphicsFamily(),
++        });
++        pool.cmdbufs = pool.handle.Allocate(1);
++    }
+ }
+ 
+ VkCommandBuffer CommandPool::Commit() {
+     const size_t index = CommitResource();
+-    const auto pool_index = index / COMMAND_BUFFER_POOL_SIZE;
+-    const auto sub_index = index % COMMAND_BUFFER_POOL_SIZE;
+-    return pools[pool_index].cmdbufs[sub_index];
++    Pool& pool = pools[index];
++    pool.handle.Reset();
++    return pool.cmdbufs[0];
+ }
+ 
+ } // namespace Vulkan
+diff --git a/src/video_core/vulkan_common/vulkan_wrapper.cpp b/src/video_core/vulkan_common/vulkan_wrapper.cpp
+index bb43fe399f..c15e7aca95 100644
+--- a/src/video_core/vulkan_common/vulkan_wrapper.cpp
++++ b/src/video_core/vulkan_common/vulkan_wrapper.cpp
+@@ -232,6 +232,7 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
+     X(vkQueueBindSparse);
+     X(vkQueueSubmit);
+     X(vkQueueSubmit2);
++    X(vkResetCommandPool);
+     X(vkResetFences);
+     X(vkResetQueryPool);
+     X(vkSetDebugUtilsObjectNameEXT);
+diff --git a/src/video_core/vulkan_common/vulkan_wrapper.h b/src/video_core/vulkan_common/vulkan_wrapper.h
+index 97d2ba3700..8bdc452ae4 100644
+--- a/src/video_core/vulkan_common/vulkan_wrapper.h
++++ b/src/video_core/vulkan_common/vulkan_wrapper.h
+@@ -348,6 +348,7 @@ struct DeviceDispatch : InstanceDispatch {
+     PFN_vkQueueBindSparse vkQueueBindSparse{};
+     PFN_vkQueueSubmit vkQueueSubmit{};
+     PFN_vkQueueSubmit2 vkQueueSubmit2{};
++    PFN_vkResetCommandPool vkResetCommandPool{};
+     PFN_vkResetFences vkResetFences{};
+     PFN_vkResetQueryPool vkResetQueryPool{};
+     PFN_vkSetDebugUtilsObjectNameEXT vkSetDebugUtilsObjectNameEXT{};
+@@ -956,6 +957,12 @@ public:
+     CommandBuffers Allocate(std::size_t num_buffers,
+                             VkCommandBufferLevel level = VK_COMMAND_BUFFER_LEVEL_PRIMARY) const;
+ 
++    /// Resets every command buffer of the pool. Without RELEASE_RESOURCES the driver may keep
++    /// their memory for the next recording.
++    void Reset(VkCommandPoolResetFlags flags = 0) const {
++        Check(dld->vkResetCommandPool(owner, handle, flags));
++    }
++
+     /// Set object name.
+     void SetObjectNameEXT(const char* name) const;
+ };
+-- 
+2.43.0
+

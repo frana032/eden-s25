@@ -1,7 +1,7 @@
-From e56cdb166feb8789ba7da72de5edcc96fbae1be8 Mon Sep 17 00:00:00 2001
+From f7480e8bd8618bef80ca7d8e8cb8bca7cb457774 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 12 Dec 2026 14:14:02 +0000
-Subject: [PATCH 4/4] [android] Personal build: install as Eden S25 next to the
+Subject: [PATCH 04/11] Personal build: install as Eden S25 next to the
  official app
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -10,7 +10,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 4 insertions(+), 2 deletions(-)
 
 diff --git a/src/android/app/build.gradle.kts b/src/android/app/build.gradle.kts
-index 984414a00..7293304a4 100644
+index 984414a004..7293304a46 100644
 --- a/src/android/app/build.gradle.kts
 +++ b/src/android/app/build.gradle.kts
 @@ -182,12 +182,14 @@ android {

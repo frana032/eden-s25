@@ -1,0 +1,218 @@
+From e659e781bc54c699ea00cda2c6ebdb694c8714f3 Mon Sep 17 00:00:00 2001
+From: Ghael-V <ghael_v@outlook.es>
+Date: Mon, 5 Oct 2026 20:59:18 +0200
+Subject: [PATCH 09/11] Vulkan scheduler: begin and submit the upload command
+ buffer only when used
+
+Every submission began two command buffers, the main one and the one the
+buffer cache moves uploads into, and submitted both with a barrier. About
+two thirds of the submissions had no upload at all (Breath of the Wild on a
+Galaxy S24 Ultra: ~300 submissions a second). Beginning a reused command
+buffer resets it, and Qualcomm's driver pays for that by freeing all of its
+memory (scudo free + madvise) and allocating it again while recording:
+vkBeginCommandBuffer alone was ~16% of the Vulkan worker thread.
+
+The upload buffer is now begun by the worker the first time something is
+recorded into it (Scheduler::RecordUpload); a submission without uploads
+sends the main buffer alone, without the extra barrier and End.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit e55b690e0822f9ee85237bb27026ac221789a436)
+---
+ .../renderer_vulkan/vk_buffer_cache.cpp       |  3 +-
+ .../renderer_vulkan/vk_master_semaphore.cpp   | 20 +++++---
+ .../renderer_vulkan/vk_scheduler.cpp          | 50 +++++++++++++------
+ src/video_core/renderer_vulkan/vk_scheduler.h | 15 ++++++
+ 4 files changed, 62 insertions(+), 26 deletions(-)
+
+diff --git a/src/video_core/renderer_vulkan/vk_buffer_cache.cpp b/src/video_core/renderer_vulkan/vk_buffer_cache.cpp
+index 488213b95a..797b283abd 100644
+--- a/src/video_core/renderer_vulkan/vk_buffer_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_buffer_cache.cpp
+@@ -469,8 +469,7 @@ void BufferCacheRuntime::CopyBuffer(VkBuffer dst_buffer, VkBuffer src_buffer,
+     boost::container::small_vector<VkBufferCopy, 8> vk_copies(copies.size());
+     std::ranges::transform(copies, vk_copies.begin(), MakeBufferCopy);
+     if (src_buffer == staging_pool.StreamBuf() && can_reorder_upload) {
+-        scheduler.RecordWithUploadBuffer([src_buffer, dst_buffer, vk_copies](
+-                                             vk::CommandBuffer, vk::CommandBuffer upload_cmdbuf) {
++        scheduler.RecordUpload([src_buffer, dst_buffer, vk_copies](vk::CommandBuffer upload_cmdbuf) {
+             upload_cmdbuf.CopyBuffer(src_buffer, dst_buffer, vk_copies);
+         });
+         return;
+diff --git a/src/video_core/renderer_vulkan/vk_master_semaphore.cpp b/src/video_core/renderer_vulkan/vk_master_semaphore.cpp
+index dbad3c6a89..4fb3467920 100644
+--- a/src/video_core/renderer_vulkan/vk_master_semaphore.cpp
++++ b/src/video_core/renderer_vulkan/vk_master_semaphore.cpp
+@@ -128,6 +128,8 @@ VkResult MasterSemaphore::SubmitQueueTimeline(vk::CommandBuffer& cmdbuf,
+                                               vk::CommandBuffer& upload_cmdbuf,
+                                               VkSemaphore signal_semaphore,
+                                               VkSemaphore wait_semaphore, u64 host_tick) {
++    // The upload command buffer is left out when nothing was recorded into it.
++    const u32 first_cmdbuf = *upload_cmdbuf == VK_NULL_HANDLE ? 1 : 0;
+     const VkSemaphore timeline_semaphore = *semaphore;
+ 
+     if (device.HasSynchronization2()) {
+@@ -186,8 +188,8 @@ VkResult MasterSemaphore::SubmitQueueTimeline(vk::CommandBuffer& cmdbuf,
+             .flags = 0,
+             .waitSemaphoreInfoCount = num_wait_semaphores,
+             .pWaitSemaphoreInfos = num_wait_semaphores ? &wait_info : nullptr,
+-            .commandBufferInfoCount = static_cast<u32>(cmdbuffer_infos.size()),
+-            .pCommandBufferInfos = cmdbuffer_infos.data(),
++            .commandBufferInfoCount = static_cast<u32>(cmdbuffer_infos.size()) - first_cmdbuf,
++            .pCommandBufferInfos = cmdbuffer_infos.data() + first_cmdbuf,
+             .signalSemaphoreInfoCount = num_signal_semaphores,
+             .pSignalSemaphoreInfos = signal_infos.data(),
+         };
+@@ -223,8 +225,8 @@ VkResult MasterSemaphore::SubmitQueueTimeline(vk::CommandBuffer& cmdbuf,
+         .waitSemaphoreCount = num_wait_semaphores,
+         .pWaitSemaphores = p_wait_sems,
+         .pWaitDstStageMask = p_wait_masks,
+-        .commandBufferCount = static_cast<u32>(cmdbuffers.size()),
+-        .pCommandBuffers = cmdbuffers.data(),
++        .commandBufferCount = static_cast<u32>(cmdbuffers.size()) - first_cmdbuf,
++        .pCommandBuffers = cmdbuffers.data() + first_cmdbuf,
+         .signalSemaphoreCount = num_signal_semaphores,
+         .pSignalSemaphores = p_signal_sems,
+     };
+@@ -236,6 +238,8 @@ VkResult MasterSemaphore::SubmitQueueFence(vk::CommandBuffer& cmdbuf,
+                                            vk::CommandBuffer& upload_cmdbuf,
+                                            VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
+                                            u64 host_tick) {
++    // The upload command buffer is left out when nothing was recorded into it.
++    const u32 first_cmdbuf = *upload_cmdbuf == VK_NULL_HANDLE ? 1 : 0;
+     if (device.HasSynchronization2()) {
+         const std::array<VkCommandBufferSubmitInfo, 2> cmdbuffer_infos{{
+             {
+@@ -278,8 +282,8 @@ VkResult MasterSemaphore::SubmitQueueFence(vk::CommandBuffer& cmdbuf,
+             .flags = 0,
+             .waitSemaphoreInfoCount = num_wait_semaphores,
+             .pWaitSemaphoreInfos = num_wait_semaphores ? &wait_info : nullptr,
+-            .commandBufferInfoCount = static_cast<u32>(cmdbuffer_infos.size()),
+-            .pCommandBufferInfos = cmdbuffer_infos.data(),
++            .commandBufferInfoCount = static_cast<u32>(cmdbuffer_infos.size()) - first_cmdbuf,
++            .pCommandBufferInfos = cmdbuffer_infos.data() + first_cmdbuf,
+             .signalSemaphoreInfoCount = num_signal_semaphores,
+             .pSignalSemaphoreInfos = num_signal_semaphores ? &signal_info : nullptr,
+         };
+@@ -313,8 +317,8 @@ VkResult MasterSemaphore::SubmitQueueFence(vk::CommandBuffer& cmdbuf,
+         .waitSemaphoreCount = num_wait_semaphores,
+         .pWaitSemaphores = p_wait_sems,
+         .pWaitDstStageMask = p_wait_masks,
+-        .commandBufferCount = static_cast<u32>(cmdbuffers.size()),
+-        .pCommandBuffers = cmdbuffers.data(),
++        .commandBufferCount = static_cast<u32>(cmdbuffers.size()) - first_cmdbuf,
++        .pCommandBuffers = cmdbuffers.data() + first_cmdbuf,
+         .signalSemaphoreCount = num_signal_semaphores,
+         .pSignalSemaphores = p_signal_sems,
+     };
+diff --git a/src/video_core/renderer_vulkan/vk_scheduler.cpp b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+index fafa5cc4cc..851ec22e7e 100644
+--- a/src/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -330,13 +330,26 @@ void Scheduler::AllocateWorkerCommandBuffer() {
+         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+         .pInheritanceInfo = nullptr,
+     });
+-    current_upload_cmdbuf = vk::CommandBuffer(command_pool->Commit(), device.GetDispatchLoader());
+-    current_upload_cmdbuf.Begin({
+-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+-        .pNext = nullptr,
+-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+-        .pInheritanceInfo = nullptr,
+-    });
++    // The upload buffer waits until something records into it: most submissions have no
++    // reordered uploads, and every begin of a reused command buffer resets it, which some drivers
++    // (Qualcomm's) pay for by freeing and later re-allocating all of its memory.
++    current_upload_cmdbuf = vk::CommandBuffer(VK_NULL_HANDLE, device.GetDispatchLoader());
++    upload_cmdbuf_begun = false;
++}
++
++vk::CommandBuffer Scheduler::WorkerUploadCommandBuffer() {
++    if (!upload_cmdbuf_begun) {
++        current_upload_cmdbuf =
++            vk::CommandBuffer(command_pool->Commit(), device.GetDispatchLoader());
++        current_upload_cmdbuf.Begin({
++            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++            .pNext = nullptr,
++            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
++            .pInheritanceInfo = nullptr,
++        });
++        upload_cmdbuf_begun = true;
++    }
++    return current_upload_cmdbuf;
+ }
+ 
+ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore) {
+@@ -345,15 +358,20 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
+ 
+     const u64 signal_value = master_semaphore->NextTick();
+     RecordWithUploadBuffer([signal_semaphore, wait_semaphore, signal_value,
+-                            this](vk::CommandBuffer cmdbuf, vk::CommandBuffer upload_cmdbuf) {
+-        static constexpr VkMemoryBarrier WRITE_BARRIER{
+-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+-            .pNext = nullptr,
+-            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+-            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+-        };
+-        upload_cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, WRITE_BARRIER);
+-        upload_cmdbuf.End();
++                            this](vk::CommandBuffer cmdbuf, vk::CommandBuffer) {
++        // Runs on the worker thread, after every command of this submission.
++        vk::CommandBuffer upload_cmdbuf = current_upload_cmdbuf;
++        if (upload_cmdbuf_begun) {
++            static constexpr VkMemoryBarrier WRITE_BARRIER{
++                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++                .pNext = nullptr,
++                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++            };
++            upload_cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
++                                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, WRITE_BARRIER);
++            upload_cmdbuf.End();
++        }
+         cmdbuf.End();
+ 
+         if (on_submit) {
+diff --git a/src/video_core/renderer_vulkan/vk_scheduler.h b/src/video_core/renderer_vulkan/vk_scheduler.h
+index d4bc8d0ec5..f4c4ef8709 100644
+--- a/src/video_core/renderer_vulkan/vk_scheduler.h
++++ b/src/video_core/renderer_vulkan/vk_scheduler.h
+@@ -110,6 +110,17 @@ public:
+         (void)chunk->Record(command);
+     }
+ 
++    /// Records a command into the upload command buffer, which is executed before the main one in
++    /// the same submission. That buffer is only begun (and submitted) when something uses it.
++    template <typename T>
++        requires std::is_invocable_v<T, vk::CommandBuffer>
++    void RecordUpload(T&& c) {
++        this->RecordWithUploadBuffer(
++            [this, command = std::move(c)](vk::CommandBuffer, vk::CommandBuffer) {
++                command(WorkerUploadCommandBuffer());
++            });
++    }
++
+     template <typename T>
+         requires std::is_invocable_v<T, vk::CommandBuffer>
+     void Record(T&& c) {
+@@ -285,6 +296,9 @@ private:
+ 
+     void AllocateWorkerCommandBuffer();
+ 
++    /// Worker thread: the upload command buffer of the current submission, begun on first use.
++    vk::CommandBuffer WorkerUploadCommandBuffer();
++
+     u64 SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore);
+ 
+     void AllocateNewContext();
+@@ -305,6 +319,7 @@ private:
+ 
+     vk::CommandBuffer current_cmdbuf;
+     vk::CommandBuffer current_upload_cmdbuf;
++    bool upload_cmdbuf_begun = false; ///< Worker thread: current_upload_cmdbuf has been begun.
+ 
+     DeferredClear deferred_clear;
+ 
+-- 
+2.43.0
+

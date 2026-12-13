@@ -1,0 +1,53 @@
+# Eden nightly + Lemon + patch mie, solo per Adreno 830 (S25, Turnip)
+
+Base: Eden master (mirror) e6bedeeef9, 11 dicembre 2026.
+Lemon (Ghael-V/Lemon-Project, v1.7.1) è un fork Android di Eden staccato a metà settembre 2026: ho confrontato le sue modifiche lato emulatore con Eden nightly e portato quelle che servono all'830.
+Licenza: Eden e Lemon sono entrambi GPL-3.0-or-later.
+
+## Cosa c'è nella build
+
+| Patch | Da dove | Cosa fa sull'830 | Guadagno atteso | Rischio |
+|---|---|---|---|---|
+| 0001 ADPF | mia | il sistema vede il thread più carico, non la media | clock più giusti, meno cali | basso |
+| 0002 attesa GPU | mia | con Turnip Eden usa il ripiego a fence: ora sveglia tutti i thread in attesa | meno micro-scatti | basso |
+| 0003 SGSR RGBA8 | mia | immagine intermedia SGSR a 8 bit invece di 16 | un po' di banda GPU | basso |
+| 0004 Eden S25 | mia | si installa accanto a Eden ufficiale | - | nessuno |
+| 0005 pool per command buffer | Lemon 40684a1faf | reset del command buffer tramite pool proprio | meno lavoro CPU nel thread Vulkan | basso |
+| 0006 shader asincroni | Lemon 27fa877b23 | decide se saltare un draw in attesa di shader con il conteggio vertici del draw corrente | meno oggetti che spariscono mentre compila | basso |
+| 0007 depth non scritto | Lemon eafea105e8 | non segna il depth come modificato se il draw non può scriverlo | meno copie e flush | basso |
+| 0008 uniform in streaming fino a 64 KiB | Lemon 8a222a2016 + f330204ccf, adattata | Eden lo faceva già fino a 16 KiB, alzato a 64 | meno interruzioni del render pass (su Adreno costano: si scarica la tile memory). Lemon: BotW da ~4.700 a ~300-500 al secondo, +3% FPS | basso-medio |
+| 0009 upload command buffer pigro | Lemon e55b690e08 | il secondo command buffer si apre solo se serve (2/3 degli invii non lo usano) | meno CPU nel thread Vulkan (Lemon: vkBeginCommandBuffer era ~16% di quel thread) | basso |
+| 0010 shuffle nel quad | Lemon 167eb5934b + eaa4f4791b, portata a mano | nei fragment shader gli SHFL.IDX dentro il quad diventano quad broadcast, e le derivate grezze diventano native | corregge strisce su Adreno, istruzioni più semplici | basso-medio |
+| 0011 fence acquire | Lemon 23a93b038c, solo la parte del puller | non svuota la GPU per un fence il cui valore è già raggiunto | Lemon in Garfield: thread GPU bloccato da 284 a 19 ms/s, circa +15% FPS in quel gioco | basso |
+
+Prova (solo con "prova" nella build): `patches-prova/0005` rendering condizionale con Turnip.
+
+## Percorsi "per altri chip" guardati in Eden
+
+- **Blocco Qualcomm in vulkan_device.cpp** (via color_write_enable, atomici a 64 bit, descriptor aliasing rotto, formati scalati emulati): vale solo per il driver Qualcomm proprietario, non per Turnip. Con il tuo driver non si attiva. Niente da togliere.
+- **maxVertexInputBindings a 32** (Turnip e Qualcomm): limite reale dell'hardware, va tenuto.
+- **Timeline semaphore spenti per Turnip**: su KGSL Turnip li emula con un thread di invio differito, che costa di più del ripiego a fence. Tenuto spento; la 0002 migliora il ripiego.
+- **Subgroup nei geometry shader spenti, gather con offset subpixel (Turnip)**: servono per la correttezza. Tenuti.
+- **Clamp della shared memory, limite storage buffer dinamici**: solo Qualcomm proprietario e ARM. Non si attivano.
+- **Thread sui core "performance"**: Eden divide i core per capacità (soglia 50% del più veloce). L'8 Elite ha 2 core da 4,3 GHz e 6 da 3,5 GHz, tutti sopra soglia: nessuna separazione, nessun core escluso. Con ADPF attivo i thread non sono neanche fissati. Niente da cambiare.
+- **Extended Dynamic State e Vertex Input Dynamic State spenti di default su Android**: gli sviluppatori di Eden li hanno spenti di proposito (glitch di vertici con Turnip in BotW e altri). Non li ho cambiati nel codice: puoi provarli a mano nelle impostazioni grafiche, gioco per gioco. Se un gioco regge, riducono gli scatti da compilazione.
+
+## Da Lemon scartato
+
+- Salto dei compute in attesa di shader (e00fb66afe): Lemon stesso l'ha ritirato, rompe il rendering.
+- Cache delle traduzioni dei fragment shader (ba5d601947): aiuta solo i caricamenti, 459 righe, rischiosa.
+- Patch legate ai salvataggi rapidi e ai download delle immagini (3d1550bb67, 400d00e239, 9475b088b8, 3a979a33ee, e422bbb67f): grandi, dipendono da altro codice di Lemon.
+- Geometry shader con effetti collaterali (30ec64fbfd): correzione per Marvel Ultimate Alliance 3, 489 righe; da prendere solo se serve per quel gioco.
+- Scritture a 8/16 bit con due atomici (f37dcd9823): serve al driver Qualcomm proprietario, non a Turnip.
+- Frame generation, ASTC per Mali, driver Lemon-Ade inclusi: non servono all'S25 o non sono lato emulatore.
+
+## Non verificato
+
+Non ho potuto compilare qui (Eden vuole Clang 19 e CMake 3.31; questa macchina ha Clang 18): il primo controllo è la build su Actions. Nessun test sul telefono: i guadagni sono le misure di Lemon su Adreno (S24 Ultra), non sull'S25.
+
+## Come provarla
+
+Stessa scena, stesse impostazioni, 2-3 minuti a gioco:
+1. Eden ufficiale, poi questa build (Eden S25).
+2. Guarda FPS medi e minimi, e la temperatura a fine prova.
+3. Se un gioco si rompe solo con questa build, dimmi quale e cosa vedi: le patch sono separate e si tolgono una alla volta.

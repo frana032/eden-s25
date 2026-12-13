@@ -1,0 +1,35 @@
+From 2e466fcc283f7892bc46cf4172e4abf440c0230b Mon Sep 17 00:00:00 2001
+From: Ghael-V <ghael_v@outlook.es>
+Date: Mon, 5 Oct 2026 18:00:44 +0200
+Subject: [PATCH 08/11] Buffer cache: stream CPU-rewritten uniform buffers up
+ to 64 KiB
+
+Eden already streams uniform buffers the CPU rewrote between draws, up to
+16 KiB, so the copy into the cached buffer doesn't end the render pass.
+Lemon measured on Adreno that the copies left in Breath of the Wild were all
+full 64 KiB constant buffers (render pass restarts ~4,700/s -> ~300-500/s,
++3% fps with Mailbox). Raise the cap to 64 KiB.
+
+Ported from Lemon (Ghael-V) 8a222a2016 + f330204ccf, GPL-3.0-or-later.
+---
+ src/video_core/buffer_cache/buffer_cache.h | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/video_core/buffer_cache/buffer_cache.h b/src/video_core/buffer_cache/buffer_cache.h
+index 370eac198c..c4140db8f6 100644
+--- a/src/video_core/buffer_cache/buffer_cache.h
++++ b/src/video_core/buffer_cache/buffer_cache.h
+@@ -952,7 +952,9 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32
+     }();
+     // Uniform data rewritten by the CPU between draws would need a transfer copy into the cached
+     // buffer, which ends the current render pass. Read it from the stream buffer instead.
+-    static constexpr u32 MAX_STREAMED_UNIFORM_BYTES = static_cast<u32>(16_KiB);
++    // Up to a full 64 KiB constant buffer, as in Lemon: in Breath of the Wild every per-draw copy
++    // left was that size, and streaming them cut the render pass restarts by about 90% on Adreno.
++    static constexpr u32 MAX_STREAMED_UNIFORM_BYTES = static_cast<u32>(64_KiB);
+     const bool use_fast_buffer = needs_alignment_stream
+         || (has_host_buffer && !memory_tracker.IsRegionGpuModified(device_addr, size)
+             && (size <= channel_state->uniform_buffer_skip_cache_size
+-- 
+2.43.0
+
