@@ -1,0 +1,40 @@
+From e0545101e7e39bae11c7cc92dd7ba8a60aeef45d Mon Sep 17 00:00:00 2001
+From: Ghael-V <ghael_v@outlook.es>
+Date: Thu, 22 Oct 2026 17:52:58 +0200
+Subject: [PATCH 12/13] Shaders: Maxwell's gather rounding on Adreno too
+
+Texture gathers on Adreno pick the neighbouring 2x2 block for a
+coordinate a hair below a texel centre, where Maxwell rounds it first.
+TOTK rebuilds positions from depth with gathers in its sun shadow pass,
+and the one-texel shift lifted the comparison depth on slopes: bands of
+ground shadowed themselves, and the per-tile classifier turned them into
+64x64 dark squares in sunlit areas, the shadow rectangles seen on the
+Odin. The fix was found for Turnip in Ryujinx Neo
+(docs/TOTK-turnip-gather-bias.md); Lemon already has the same nudge
+(need_gather_subpixel_offset, 1/512 texel) for AMD and Intel and now
+enables it for Qualcomm's driver and Turnip as well.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 8d62cd2dc0389c977d45f071ef97ab0c1a8e132f)
+---
+ src/video_core/renderer_vulkan/vk_pipeline_cache.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 2f192daf0f..10898f0024 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -442,6 +442,10 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
+ 
+         .lower_left_origin_mode = false,
+         .need_declared_frag_colors = false,
++        // Adreno too: on a coordinate right at a texel centre it picks the other 2x2 block than
++        // Maxwell does. TOTK rebuilds positions from depth with gathers, and the one-texel shift
++        // made sloped ground shadow itself: 64x64 dark squares in sunlit areas (found for Turnip
++        // in Ryujinx Neo, docs/TOTK-turnip-gather-bias.md).
+         .need_gather_subpixel_offset = driver_id == VK_DRIVER_ID_AMD_PROPRIETARY ||
+                                        driver_id == VK_DRIVER_ID_AMD_OPEN_SOURCE ||
+                                        driver_id == VK_DRIVER_ID_MESA_RADV ||
+-- 
+2.43.0
+

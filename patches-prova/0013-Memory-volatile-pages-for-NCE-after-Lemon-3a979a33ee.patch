@@ -1,0 +1,382 @@
+From 9242f6ed104fe16a9ea2a2d365a3f65fc7d4a222 Mon Sep 17 00:00:00 2001
+From: frana032 <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 11:57:20 +0000
+Subject: [PATCH 13/13] Memory: volatile pages for NCE (after Lemon 3a979a33ee)
+
+A cached page the CPU writes twice within 250 ms stays writable; the GPU caches
+over it are invalidated before each command list and each present. Ordinary
+faults on cached pages are queued the same way instead of taking the cache locks
+on the faulting thread. Writes over GPU-modified data still take the slow path.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/core/core.cpp             |   4 +
+ src/core/core.h               |   1 +
+ src/core/memory.cpp           | 224 ++++++++++++++++++++++++++++++++--
+ src/core/memory.h             |   6 +
+ src/video_core/gpu.cpp        |   2 +
+ src/video_core/gpu_thread.cpp |   1 +
+ src/video_core/host.h         |   3 +
+ 7 files changed, 233 insertions(+), 8 deletions(-)
+
+diff --git a/src/core/core.cpp b/src/core/core.cpp
+index fa0f9e4ebf..16240853aa 100644
+--- a/src/core/core.cpp
++++ b/src/core/core.cpp
+@@ -1018,6 +1018,10 @@ void System::EndGameFrame() {
+     GetPerfStats().EndGameFrame();
+ }
+ 
++void System::ReportVolatileGuestPages() {
++    ApplicationMemory().ReportVolatilePages();
++}
++
+ void System::RegisterHostThread() {
+     impl->kernel.RegisterHostThread();
+ }
+diff --git a/src/core/core.h b/src/core/core.h
+index 545667a4dc..1a826d579d 100644
+--- a/src/core/core.h
++++ b/src/core/core.h
+@@ -425,6 +425,7 @@ public:
+     [[nodiscard]] const u8* DeviceMemoryBase() override;
+     [[nodiscard]] Core::Memory::GuestMemoryAccess& ApplicationGuestMemory() override;
+     void EndGameFrame() override;
++    void ReportVolatileGuestPages() override;
+ 
+     /// Tells if system is running on multicore.
+     [[nodiscard]] bool IsMulticore() const;
+diff --git a/src/core/memory.cpp b/src/core/memory.cpp
+index 74ca244191..182b4c786f 100644
+--- a/src/core/memory.cpp
++++ b/src/core/memory.cpp
+@@ -6,11 +6,14 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cstring>
+ #include <mutex>
+ #include <span>
+ #include <thread>
+ #include <type_traits>
++#include <unordered_map>
++#include <unordered_set>
+ #include <vector>
+ 
+ #include "common/assert.h"
+@@ -461,7 +464,11 @@ struct Memory::Impl {
+             if (!cached) {
+                 perm |= Common::MemoryPermission::Write;
+             }
+-            host_buffer->Protect(vaddr, size, perm);
++            if (cached && has_volatile_pages.load(std::memory_order_relaxed)) {
++                ProtectSkippingVolatile(vaddr, size, perm);
++            } else {
++                host_buffer->Protect(vaddr, size, perm);
++            }
+         }
+ 
+         // Iterate over a contiguous CPU address space, which corresponds to the specified GPU
+@@ -764,6 +771,195 @@ struct Memory::Impl {
+         return true;
+     }
+ 
++    /// True when the GPU holds writes in this range that guest memory doesn't have yet: a CPU
++    /// access there has to go through the slow path, which flushes them first.
++    bool HasPendingGpuWrites(const u8* p, size_t size) {
++        constexpr size_t sys_core = Core::Hardware::NUM_CPU_CORES - 1;
++        const size_t core = (std::min)(system.GetCurrentHostThreadID(), sys_core);
++        if (!gpu_device_memory) [[unlikely]] {
++            gpu_device_memory = &system.Host1x().MemoryManager();
++        }
++        if (core == sys_core) [[unlikely]] {
++            sys_core_guard.lock();
++        }
++        SCOPE_EXIT {
++            if (core == sys_core) [[unlikely]] {
++                sys_core_guard.unlock();
++            }
++        };
++        bool has_pending_writes = false;
++        auto& gpu = system.GPU();
++        gpu_device_memory->ApplyOpOnPointer(p, scratch_buffers[core], [&](DAddr address) {
++            has_pending_writes |= gpu.MustFlushRegion(address, size);
++        });
++        return has_pending_writes;
++    }
++
++    static s64 SteadyNs() {
++        return std::chrono::duration_cast<std::chrono::nanoseconds>(
++                   std::chrono::steady_clock::now().time_since_epoch())
++            .count();
++    }
++
++    // Volatile pages, after Lemon (3a979a33ee) and Ryujinx. With NCE every CPU write to a page the
++    // GPU caches faults, and the fault invalidates the GPU caches over the page, which the GPU
++    // caches and protects again at its next use. A page the game writes every frame (vertex data,
++    // constants, a frame it decodes itself) went through that every frame: Lemon saw one game take
++    // ~50,000 faults a second, two CPU cores' worth. A page that faults again within
++    // HotPageWindowNs stays writable instead, and is reported written before the GPU runs each
++    // command list and before each present (ReportVolatilePages).
++    static constexpr s64 HotPageWindowNs = 250'000'000;
++    static constexpr u32 VolatileStrikes = 2;
++    static constexpr u32 VolatileAgainStrikes = 1;
++    static constexpr s64 VolatileLifetimeNs = 20'000'000'000;
++    static constexpr u64 VolatileLifetimeSpreadMs = 20'000;
++    static constexpr s64 HotVolatilePageKeepNs = 60'000'000'000;
++    static constexpr size_t MaxHotPages = 1 << 16;
++
++    /// Counts a CPU write fault on a cached page; returns true once the page is volatile.
++    bool NoteCachedWrite(u64 vaddr) {
++        const u64 page = vaddr >> YUZU_PAGEBITS;
++        const s64 now = SteadyNs();
++        std::scoped_lock lock{volatile_mutex};
++        if (hot_pages.size() >= MaxHotPages) {
++            ForgetColdPages(now);
++        }
++        HotPage& hot = hot_pages[page];
++        hot.strikes = now - hot.last_fault_ns < HotPageWindowNs ? hot.strikes + 1 : 1;
++        hot.last_fault_ns = now;
++        if (hot.strikes < (hot.was_volatile ? VolatileAgainStrikes : VolatileStrikes)) {
++            return false;
++        }
++        MakeVolatile(page, now);
++        return true;
++    }
++
++    /// Makes a faulting cached page writable and queues it, so the GPU caches over it are
++    /// invalidated before the GPU runs its next command list, without taking the cache locks here.
++    void QueueCachedWrite(u64 vaddr) {
++        const u64 page = vaddr >> YUZU_PAGEBITS;
++        host_buffer->Protect(page << YUZU_PAGEBITS, YUZU_PAGESIZE,
++                             Common::MemoryPermission::ReadWrite);
++        // Queued after it became writable and before the write: a report in between invalidates
++        // nothing for it, the next one does.
++        std::scoped_lock lock{volatile_mutex};
++        written_pages.insert(page);
++        has_written_pages.store(true, std::memory_order_relaxed);
++    }
++
++    void MakeVolatile(u64 page, s64 now) {
++        auto& hot = hot_pages[page];
++        hot.strikes = 0;
++        hot.was_volatile = true;
++        // Pages turn volatile in bursts; spread their lifetimes so they don't all expire at once.
++        const u64 spread_ms =
++            (((page * 0x9E3779B97F4A7C15ULL) >> 32) * VolatileLifetimeSpreadMs) >> 32;
++        const s64 lifetime = VolatileLifetimeNs + static_cast<s64>(spread_ms) * 1'000'000;
++        volatile_pages.insert_or_assign(page, now + lifetime);
++        has_volatile_pages.store(true, std::memory_order_relaxed);
++    }
++
++    void ForgetColdPages(s64 now) {
++        std::erase_if(hot_pages, [this, now](const auto& entry) {
++            const auto& [page, hot] = entry;
++            const s64 keep = hot.was_volatile ? HotVolatilePageKeepNs : HotPageWindowNs;
++            return now - hot.last_fault_ns >= keep && !volatile_pages.contains(page);
++        });
++    }
++
++    /// Protects the range as the GPU caches it, leaving its volatile pages writable.
++    void ProtectSkippingVolatile(u64 vaddr, u64 size, Common::MemoryPermission perm) {
++        std::scoped_lock lock{volatile_mutex};
++        const u64 end = vaddr + size;
++        u64 run_begin = vaddr;
++        for (u64 addr = vaddr & ~YUZU_PAGEMASK; addr < end; addr += YUZU_PAGESIZE) {
++            if (volatile_pages.contains(addr >> YUZU_PAGEBITS)) {
++                const u64 page_begin = (std::max)(addr, vaddr);
++                if (page_begin > run_begin) {
++                    host_buffer->Protect(run_begin, page_begin - run_begin, perm);
++                }
++                run_begin = addr + YUZU_PAGESIZE;
++            }
++        }
++        if (end > run_begin) {
++            host_buffer->Protect(run_begin, end - run_begin, perm);
++        }
++    }
++
++    /// The CPU may have written any volatile or queued page since the GPU last read it:
++    /// invalidates the GPU caches over them. Volatile pages past their lifetime stop being
++    /// volatile after this last report.
++    void ReportVolatilePages() {
++        if (!has_volatile_pages.load(std::memory_order_relaxed) &&
++            !has_written_pages.load(std::memory_order_relaxed)) {
++            return;
++        }
++        std::vector<u64> pages;
++        {
++            std::scoped_lock lock{volatile_mutex};
++            pages.reserve(volatile_pages.size() + written_pages.size());
++            pages.assign(written_pages.begin(), written_pages.end());
++            written_pages.clear();
++            has_written_pages.store(false, std::memory_order_relaxed);
++            const s64 now = SteadyNs();
++            for (auto it = volatile_pages.begin(); it != volatile_pages.end();) {
++                pages.push_back(it->first);
++                it = now >= it->second ? volatile_pages.erase(it) : std::next(it);
++            }
++            if (volatile_pages.empty()) {
++                has_volatile_pages.store(false, std::memory_order_relaxed);
++            }
++            if (now - last_forget_ns >= HotVolatilePageKeepNs) {
++                last_forget_ns = now;
++                ForgetColdPages(now);
++            }
++        }
++        if (!gpu_device_memory) [[unlikely]] {
++            gpu_device_memory = &system.Host1x().MemoryManager();
++        }
++        std::scoped_lock report_lock{report_mutex};
++        // The same guest memory can be mapped at more than one device address.
++        report_addresses.clear();
++        for (const u64 page : pages) {
++            const u8* const ptr = GetPointerImpl(page << YUZU_PAGEBITS, [] {}, [] {});
++            if (ptr != nullptr) {
++                gpu_device_memory->ApplyOpOnPointer(ptr, report_scratch, [this](DAddr address) {
++                    report_addresses.push_back(address >> YUZU_PAGEBITS);
++                });
++            }
++        }
++        std::sort(report_addresses.begin(), report_addresses.end());
++        auto& gpu = system.GPU();
++        for (size_t i = 0; i < report_addresses.size();) {
++            size_t end = i + 1;
++            while (end < report_addresses.size() &&
++                   report_addresses[end] <= report_addresses[end - 1] + 1) {
++                ++end;
++            }
++            const u64 first = report_addresses[i];
++            const u64 count = report_addresses[end - 1] - first + 1;
++            gpu.InvalidateRegion(first << YUZU_PAGEBITS, count << YUZU_PAGEBITS);
++            i = end;
++        }
++    }
++
++    struct HotPage {
++        s64 last_fault_ns = 0;
++        u32 strikes = 0;
++        bool was_volatile = false;
++    };
++    std::mutex volatile_mutex;
++    std::unordered_map<u64, HotPage> hot_pages;
++    std::unordered_map<u64, s64> volatile_pages; // page -> when it stops being volatile
++    std::atomic<bool> has_volatile_pages = false;
++    std::unordered_set<u64> written_pages; // faulted since the last report
++    std::atomic<bool> has_written_pages = false;
++    s64 last_forget_ns = 0;
++    // ReportVolatilePages runs on the GPU thread, and for presents on the thread that signals.
++    std::mutex report_mutex;
++    Common::ScratchBuffer<u32> report_scratch;
++    std::vector<u64> report_addresses;
++
+     Core::System& system;
+     Tegra::MaxwellDeviceMemoryManager* gpu_device_memory{};
+     Common::PageTable* current_page_table = nullptr;
+@@ -977,20 +1173,32 @@ NCEAccessFaultAction Memory::InvalidateNCE(Common::ProcessAddress vaddr, size_t
+             mapped = false;
+         },
+         [&] { rasterizer = true; });
+-#ifdef __ANDROID__
+-    if (!rasterizer && mapped) {
+-        impl->host_buffer->DeferredMapSeparateHeap(GetInteger(vaddr));
+-    }
+-#endif
+-
++    bool queued = false;
+     if (rasterizer) {
+-        if (!impl->TryInvalidateGPUMemory(ptr, size)) {
++        // What the GPU wrote there and guest memory lacks must be flushed first: slow path.
++        if (impl->HasPendingGpuWrites(ptr, size)) {
+             return NCEAccessFaultAction::Instruction;
+         }
++        // Make the page writable now and invalidate the GPU caches over it before the GPU's next
++        // command list. A page that keeps faulting turns volatile and stays writable.
++        impl->NoteCachedWrite(GetInteger(vaddr));
++        impl->QueueCachedWrite(GetInteger(vaddr));
++        queued = true;
++    }
++#ifdef __ANDROID__
++    // A queued page stays cached until the next report, so map it here if it is in a separate
++    // heap mapping that isn't resident; otherwise the access faults again and again.
++    if ((!rasterizer || queued) && mapped) {
++        impl->host_buffer->DeferredMapSeparateHeap(GetInteger(vaddr));
+     }
++#endif
+     return mapped && ptr != nullptr ? NCEAccessFaultAction::Retry : NCEAccessFaultAction::Unmapped;
+ }
+ 
++void Memory::ReportVolatilePages() {
++    impl->ReportVolatilePages();
++}
++
+ bool Memory::InvalidateSeparateHeap(void* fault_address) {
+ #ifdef __ANDROID__
+     return impl->host_buffer->DeferredMapSeparateHeap(static_cast<u8*>(fault_address));
+diff --git a/src/core/memory.h b/src/core/memory.h
+index 5a600c1745..7776002330 100644
+--- a/src/core/memory.h
++++ b/src/core/memory.h
+@@ -494,6 +494,12 @@ public:
+ 
+     NCEAccessFaultAction InvalidateNCE(Common::ProcessAddress vaddr, size_t size);
+ 
++    /**
++     * Invalidates the GPU caches over the cached pages the CPU wrote without the GPU knowing yet
++     * (see InvalidateNCE). Called before the GPU runs each command list and before each present.
++     */
++    void ReportVolatilePages();
++
+     bool InvalidateSeparateHeap(void* fault_address);
+ 
+ private:
+diff --git a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
+index abc47e69d5..2c95af331d 100644
+--- a/src/video_core/gpu.cpp
++++ b/src/video_core/gpu.cpp
+@@ -306,6 +306,7 @@ struct GPU::Impl {
+             [this, current_request_counter, num_fences, composite_layers = std::move(layers),
+              composite_fences = std::move(fences)] {
+                 if (num_fences == 0) {
++                    system.ReportVolatileGuestPages();
+                     renderer->Composite(composite_layers);
+                     return;
+                 }
+@@ -318,6 +319,7 @@ struct GPU::Impl {
+                         }
+                         free_swap_counters.push_back(current_request_counter);
+                     }
++                    system.ReportVolatileGuestPages();
+                     renderer->Composite(composite_layers);
+                 };
+                 for (size_t i = 0; i < num_fences; i++) {
+diff --git a/src/video_core/gpu_thread.cpp b/src/video_core/gpu_thread.cpp
+index e99657cc91..66c85fa6e6 100644
+--- a/src/video_core/gpu_thread.cpp
++++ b/src/video_core/gpu_thread.cpp
+@@ -40,6 +40,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
+                 break;
+             }
+             if (auto* submit_list = std::get_if<SubmitListCommand>(&next.data)) {
++                system.ReportVolatileGuestPages();
+                 scheduler.Push(system.GPU(), submit_list->channel, std::move(submit_list->entries));
+             } else if (std::holds_alternative<GPUTickCommand>(next.data)) {
+                 system.GPU().TickWork();
+diff --git a/src/video_core/host.h b/src/video_core/host.h
+index 2a893ea6ce..5abb35d8e6 100644
+--- a/src/video_core/host.h
++++ b/src/video_core/host.h
+@@ -35,6 +35,9 @@ public:
+     virtual void GatherGPUDirtyMemory(std::function<void(PAddr, size_t)>& callback) = 0;
+     [[nodiscard]] virtual u64 GPUTicks() = 0;
+     virtual void EndGameFrame() = 0;
++    /// Invalidates the GPU caches over guest pages the CPU wrote without faulting (volatile
++    /// pages); call before the GPU reads guest memory for a command list or a present.
++    virtual void ReportVolatileGuestPages() = 0;
+ 
+ protected:
+     ~Host() = default;
+-- 
+2.43.0
+

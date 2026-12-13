@@ -32,11 +32,16 @@ Prova (solo con "prova" nella build): `patches-prova/0005` rendering condizional
 - **Thread sui core "performance"**: Eden divide i core per capacità (soglia 50% del più veloce). L'8 Elite ha 2 core da 4,3 GHz e 6 da 3,5 GHz, tutti sopra soglia: nessuna separazione, nessun core escluso. Con ADPF attivo i thread non sono neanche fissati. Niente da cambiare.
 - **Extended Dynamic State e Vertex Input Dynamic State spenti di default su Android**: gli sviluppatori di Eden li hanno spenti di proposito (glitch di vertici con Turnip in BotW e altri). Non li ho cambiati nel codice: puoi provarli a mano nelle impostazioni grafiche, gioco per gioco. Se un gioco regge, riducono gli scatti da compilazione.
 
+## Round 2 (dopo la r4)
+
+- **0012 Arrotondamento gather di Maxwell anche su Adreno** (da Lemon 8d62cd2dc0): i texture gather usano lo stesso arrotondamento subpixel della Switch anche con Turnip. Corregge i quadrati 64x64 nelle ombre di Zelda TOTK. Effetto: solo correttezza, costo trascurabile. Rischio: basso.
+- **prova/0013 Pagine "volatili" per NCE** (da Lemon 3a979a33ee, adattata a Eden): una pagina che il gioco riscrive di continuo (vertici, costanti) smette di generare un fault a ogni scrittura; resta scrivibile e la cache GPU sopra viene invalidata prima di ogni lista di comandi e di ogni frame. Anche i fault normali non prendono più i lock delle cache sul thread della CPU. Lemon ha misurato fino a ~50.000 fault al secondo in un gioco, circa due core. Effetto: meno CPU sprecata nei giochi che riscrivono buffer ogni frame. Rischio: medio-alto, scritta da me sopra la memoria di Eden (Lemon ha una base diversa), non compilata qui; può dare dati vecchi per un frame o glitch. Solo nella build sperimentale.
+
 ## Da Lemon scartato
 
 - Salto dei compute in attesa di shader (e00fb66afe): Lemon stesso l'ha ritirato, rompe il rendering.
 - Cache delle traduzioni dei fragment shader (ba5d601947): aiuta solo i caricamenti, 459 righe, rischiosa.
-- Patch legate ai salvataggi rapidi e ai download delle immagini (3d1550bb67, 400d00e239, 9475b088b8, 3a979a33ee, e422bbb67f): grandi, dipendono da altro codice di Lemon.
+- Patch legate ai salvataggi rapidi e ai download delle immagini (3d1550bb67, 400d00e239, 9475b088b8, e422bbb67f; la 3a979a33ee è ora la prova 0013): grandi, dipendono da altro codice di Lemon.
 - Geometry shader con effetti collaterali (30ec64fbfd): correzione per Marvel Ultimate Alliance 3, 489 righe; da prendere solo se serve per quel gioco.
 - Scritture a 8/16 bit con due atomici (f37dcd9823): serve al driver Qualcomm proprietario, non a Turnip.
 - Frame generation, ASTC per Mali, driver Lemon-Ade inclusi: non servono all'S25 o non sono lato emulatore.

@@ -1,6 +1,6 @@
 # Workflow del repository privato frana032/eden-s25.
 # Struttura del repository previsto:
-#   patches/*.patch          serie principale (0001-0011)
+#   patches/*.patch          serie principale (0001-0012)
 #   patches-prova/*.patch    esperimenti, applicati solo se richiesto
 #   .github/workflows/build.yml  (questo file)
 #
