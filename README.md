@@ -70,7 +70,7 @@ The workflow only runs when started by hand; pushes don't start it. A build take
 ## Credits and license
 
 - [Eden](https://github.com/eden-emulator/mirror) and its contributors, building on yuzu and Citra
-- The Lemon-Ade team, for [Lemon](https://github.com/Ghael-V/Lemon-Project); patches taken from Lemon keep their original authorship in the patch files
+- The Lemon-Ade team, for [Lemon](https://github.com/Ghael-V/Lemon-Project); the tables above name the Lemon commit behind each patch taken from it
 - Mesa's Turnip developers
 
 Eden and Lemon are licensed GPL-3.0-or-later, and so are the patches in this repository. This is a personal, unofficial build; it is not affiliated with the Eden or Lemon projects.
