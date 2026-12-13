@@ -1,14 +1,76 @@
 # Eden S25
 
-Patch personali per Eden (emulatore Switch) sul Galaxy S25 (Adreno 830, driver Turnip).
+A personal build of [Eden](https://github.com/eden-emulator/mirror), the Nintendo Switch emulator, tuned for one device: the Samsung Galaxy S25 (Snapdragon 8 Elite, **Adreno 830**) running the open-source **Turnip** Vulkan driver.
 
-- `patches/`: serie principale, applicata sempre: 0001-0004 mie (ADPF, attesa GPU, SGSR a 8 bit, app "Eden S25"), 0005-0010 prese da Lemon, 0011 da Lemon adattata.
-- `patches-prova/`: esperimenti, applicati solo se scegli "prova" nella build.
-- `ANALISI.md`: cosa fa ogni patch, guadagno stimato e rischi.
+It is Eden nightly, plus the emulator-side changes from [Lemon](https://github.com/Ghael-V/Lemon-Project) (an Android fork of Eden) that help the Adreno 830, plus a few changes of my own. The goal is better performance at the same battery use, not a general-purpose fork: nothing here is tested on other GPUs.
 
-## Come compilare
+- Base: Eden master `e6bedeeef9` (11 December 2026)
+- Driver it is meant for: my Turnip build for the Adreno 830 (repo `turnip-830-eden`)
+- Notes in Italian, with expected gains and what was left out: [`ADRENO830.md`](ADRENO830.md), [`ANALISI.md`](ANALISI.md)
 
-Actions → **Build Eden S25** → Run workflow. Puoi indicare un commit di Eden (vuoto = master) e se includere le patch di prova.
-L'APK finisce nelle Release. Si installa come "Eden S25" accanto all'Eden ufficiale; è firmato con la chiave di debug.
+## Releases
 
-Codice di Eden: https://github.com/eden-emulator/mirror (GPL-3.0). Le patch seguono la stessa licenza.
+| Release | What it is | Use it for |
+|---|---|---|
+| `s25-e6bedeeef9-r4` | Main series 0001-0011 | Stable, everyday use |
+| `s25-e6bedeeef9-r5-prova` (pre-release) | Main series 0001-0012 + both experimental patches | Testing; may glitch |
+
+Each release has one APK, `app-mainline-release.apk`.
+
+## Patches
+
+### Main series (`patches/`, always applied)
+
+| Patch | Source | What it does | Risk |
+|---|---|---|---|
+| 0001 ADPF | mine | Reports the busiest thread's CPU time to Android's performance hint, not the frame time, so clocks follow the real load | low |
+| 0002 GPU wait | mine | The fence fallback used with Turnip wakes every waiting thread, not just one | low |
+| 0003 SGSR RGBA8 | mine | Snapdragon GSR's intermediate image in 8-bit instead of 16-bit: less GPU bandwidth | low |
+| 0004 Eden S25 package | mine | Installs as "Eden S25" next to the official Eden | none |
+| 0005 Command buffer pool | Lemon `40684a1faf` | Resets command buffers through their own pool: less CPU on the Vulkan thread | low |
+| 0006 Async shaders | Lemon `27fa877b23` | Uses the current draw's vertex count to decide what to skip while shaders compile | low |
+| 0007 Depth not modified | Lemon `eafea105e8` | Doesn't mark the depth buffer modified when a draw can't write it: fewer copies and flushes | low |
+| 0008 Uniform streaming to 64 KiB | Lemon `8a222a2016` + `f330204ccf`, adapted | Streams CPU-rewritten uniform buffers up to 64 KiB (Eden: 16 KiB): fewer render pass breaks, which are costly on a tiled GPU | low-medium |
+| 0009 Lazy upload command buffer | Lemon `e55b690e08` | Begins the upload command buffer only when it is used | low |
+| 0010 Quad shuffles | Lemon `167eb5934b` + `eaa4f4791b`, ported | Folds in-quad `SHFL.IDX` into quad broadcasts and uses native derivatives: fixes stripes on Adreno | low-medium |
+| 0011 Fence acquire | Lemon `23a93b038c` (puller part) | Doesn't drain the GPU for a fence whose value is already reached | low |
+| 0012 Gather rounding | Lemon `8d62cd2dc0` | Maxwell's subpixel gather rounding on Turnip too: fixes the 64x64 shadow squares in Zelda TOTK | low |
+
+### Experimental (`patches-prova/`, only when the build's "prova" box is ticked)
+
+| Patch | Source | What it does | Risk |
+|---|---|---|---|
+| 0005 Conditional rendering | mine | Lets Turnip use host conditional rendering again, so the GPU skips hidden draws | medium: Eden turned it off for Turnip glitches |
+| 0013 Volatile pages | Lemon `3a979a33ee`, rewritten for Eden's memory code | A page the game rewrites every frame stops faulting on each write; the GPU caches over it are invalidated before each command list and present. Lemon measured up to about two CPU cores saved in one game | medium-high: stale data or glitches for a frame are possible |
+
+## Install
+
+1. Download the APK from a release.
+2. Install it. It uses the package `dev.eden.eden_emulator.s25`, so it sits next to the official Eden and has its own data; set up keys, firmware and games again.
+3. In Eden S25, pick the Turnip driver under the GPU driver manager.
+
+The APK is signed with Eden's debug key, so Android may ask to allow installing from this source.
+
+## Recommended settings
+
+- GPU accuracy: Normal; resolution 1x (or 0.75x with Snapdragon GSR where a game is heavy)
+- Try per game: Extended Dynamic State, Vertex Input Dynamic State, Optimized vertex buffers. Eden turns them off on Android because some games break with Turnip; where a game holds up, they cut shader-compile stutter.
+- GPU fence behavior: try Immediate
+- To compare: same scene, same settings, 2-3 minutes with r4 and then r5, watching average and minimum FPS and temperature
+
+## Build
+
+Actions → **Build Eden S25** → Run workflow. Inputs:
+
+- `eden_ref`: an Eden mirror commit, as a **full SHA** (or `master`)
+- `prova`: also apply `patches-prova/` (the release is then marked as a pre-release with a `-prova` suffix)
+
+The workflow only runs when started by hand; pushes don't start it. A build takes about 50-60 minutes.
+
+## Credits and license
+
+- [Eden](https://github.com/eden-emulator/mirror) and its contributors, building on yuzu and Citra
+- The Lemon-Ade team, for [Lemon](https://github.com/Ghael-V/Lemon-Project); patches taken from Lemon keep their original authorship in the patch files
+- Mesa's Turnip developers
+
+Eden and Lemon are licensed GPL-3.0-or-later, and so are the patches in this repository. This is a personal, unofficial build; it is not affiliated with the Eden or Lemon projects.
