@@ -53,7 +53,7 @@ Each release has one APK, `app-mainline-release.apk`.
 2. Install it. It uses the package `dev.eden.eden_emulator.s25`, so it sits next to the official Eden and has its own data; set up keys, firmware and games again.
 3. In Eden S25, pick the Turnip driver under the GPU driver manager.
 
-The APK is signed with Eden's debug key, so Android may ask to allow installing from this source.
+The APK is signed with the fixed debug key that ships in Eden's source tree, so every release here has the same signature. A newer release installs as an update over an older one (r4 → r5 → r6), keeping games, saves and settings. Each build has a higher versionCode (Eden derives it from the build time). Android may ask to allow installing from this source.
 
 ## Recommended settings
 
