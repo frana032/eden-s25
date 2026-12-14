@@ -1,6 +1,6 @@
 # Workflow del repository privato frana032/eden-s25.
 # Struttura del repository previsto:
-#   patches/*.patch          serie principale (0001-0012)
+#   patches/*.patch          serie principale (0001-0015)
 #   patches-prova/*.patch    esperimenti, applicati solo se richiesto
 #   .github/workflows/build.yml  (questo file)
 #
@@ -21,6 +21,10 @@ on:
         description: "Applica anche le patch sperimentali (patches-prova)"
         type: boolean
         default: false
+      titolo:
+        description: "Titolo della release (vuoto = il tag)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -76,11 +80,12 @@ jobs:
       - name: Pubblica la release
         env:
           GH_TOKEN: ${{ github.token }}
+          TITOLO: ${{ inputs.titolo }}
         run: |
           TAG="s25-${EDEN_SHA}-r${{ github.run_number }}"
           [ "${{ inputs.prova }}" = "true" ] && TAG="${TAG}-prova"
           ls eden/artifacts
           gh release create "$TAG" eden/artifacts/*.apk \
-            --repo "$GITHUB_REPOSITORY" --title "$TAG" \
+            --repo "$GITHUB_REPOSITORY" --title "${TITOLO:-$TAG}" \
             --notes "Eden ${EDEN_SHA} + patch S25. Prova: ${{ inputs.prova }}" \
             $([ "${{ inputs.prova }}" = "true" ] && echo --prerelease)

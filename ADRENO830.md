@@ -20,7 +20,7 @@ Licenza: Eden e Lemon sono entrambi GPL-3.0-or-later.
 | 0010 shuffle nel quad | Lemon 167eb5934b + eaa4f4791b, portata a mano | nei fragment shader gli SHFL.IDX dentro il quad diventano quad broadcast, e le derivate grezze diventano native | corregge strisce su Adreno, istruzioni più semplici | basso-medio |
 | 0011 fence acquire | Lemon 23a93b038c, solo la parte del puller | non svuota la GPU per un fence il cui valore è già raggiunto | Lemon in Garfield: thread GPU bloccato da 284 a 19 ms/s, circa +15% FPS in quel gioco | basso |
 
-Prova (solo con "prova" nella build): `patches-prova/0005` rendering condizionale con Turnip.
+Prova (solo con "prova" nella build): `patches-prova/P1` rendering condizionale con Turnip, `P2` pagine volatili.
 
 ## Percorsi "per altri chip" guardati in Eden
 
@@ -35,13 +35,23 @@ Prova (solo con "prova" nella build): `patches-prova/0005` rendering condizional
 ## Round 2 (dopo la r4)
 
 - **0012 Arrotondamento gather di Maxwell anche su Adreno** (da Lemon 8d62cd2dc0): i texture gather usano lo stesso arrotondamento subpixel della Switch anche con Turnip. Corregge i quadrati 64x64 nelle ombre di Zelda TOTK. Effetto: solo correttezza, costo trascurabile. Rischio: basso.
-- **prova/0013 Pagine "volatili" per NCE** (da Lemon 3a979a33ee, adattata a Eden): una pagina che il gioco riscrive di continuo (vertici, costanti) smette di generare un fault a ogni scrittura; resta scrivibile e la cache GPU sopra viene invalidata prima di ogni lista di comandi e di ogni frame. Anche i fault normali non prendono più i lock delle cache sul thread della CPU. Lemon ha misurato fino a ~50.000 fault al secondo in un gioco, circa due core. Effetto: meno CPU sprecata nei giochi che riscrivono buffer ogni frame. Rischio: medio-alto, scritta da me sopra la memoria di Eden (Lemon ha una base diversa), non compilata qui; può dare dati vecchi per un frame o glitch. Solo nella build sperimentale.
+- **prova/P2 Pagine "volatili" per NCE** (da Lemon 3a979a33ee, adattata a Eden): una pagina che il gioco riscrive di continuo (vertici, costanti) smette di generare un fault a ogni scrittura; resta scrivibile e la cache GPU sopra viene invalidata prima di ogni lista di comandi e di ogni frame. Anche i fault normali non prendono più i lock delle cache sul thread della CPU. Lemon ha misurato fino a ~50.000 fault al secondo in un gioco, circa due core. Effetto: meno CPU sprecata nei giochi che riscrivono buffer ogni frame. Rischio: medio-alto, scritta da me sopra la memoria di Eden (Lemon ha una base diversa), non compilata qui; può dare dati vecchi per un frame o glitch. Solo nella build sperimentale.
+
+## Round 3 (release stabile r6)
+
+Eden nightly dopo l'11 dicembre: solo modifiche desktop e il porting ai moduli C++20 (1.723 file), niente per Android; base tenuta a e6bedeeef9. Lemon: nessun commit nuovo.
+
+- **0013 Registri TLS di NCE** (Lemon 705854731a): un thread interrotto prima di partire non riceve più indirizzo TLS 0, che faceva chiudere il gioco. Rischio basso.
+- **0014 Lock sugli eventi vsync** (Lemon c34df1df75): niente più crash quando si chiude un applet (per esempio l'errore di rete) mentre arriva il vsync. Rischio basso.
+- **0015 Istruzione illegale in NCE** (Lemon 812955386d): il thread del gioco si ferma e finisce nel log invece di chiudere l'app (capitava chiudendo i giochi). Rischio basso.
+
+Già in Eden, non servono: interrupt doppi NCE (#4530), draw con effetti collaterali con shader asincroni (#4639), ordine di chiusura del renderer. Scartata la 31f56ab99a di Lemon: aiuta solo con GPU sincrona, e in Eden la GPU asincrona è già attiva di default.
 
 ## Da Lemon scartato
 
 - Salto dei compute in attesa di shader (e00fb66afe): Lemon stesso l'ha ritirato, rompe il rendering.
 - Cache delle traduzioni dei fragment shader (ba5d601947): aiuta solo i caricamenti, 459 righe, rischiosa.
-- Patch legate ai salvataggi rapidi e ai download delle immagini (3d1550bb67, 400d00e239, 9475b088b8, e422bbb67f; la 3a979a33ee è ora la prova 0013): grandi, dipendono da altro codice di Lemon.
+- Patch legate ai salvataggi rapidi e ai download delle immagini (3d1550bb67, 400d00e239, 9475b088b8, e422bbb67f; la 3a979a33ee è ora la prova P2): grandi, dipendono da altro codice di Lemon.
 - Geometry shader con effetti collaterali (30ec64fbfd): correzione per Marvel Ultimate Alliance 3, 489 righe; da prendere solo se serve per quel gioco.
 - Scritture a 8/16 bit con due atomici (f37dcd9823): serve al driver Qualcomm proprietario, non a Turnip.
 - Frame generation, ASTC per Mali, driver Lemon-Ade inclusi: non servono all'S25 o non sono lato emulatore.

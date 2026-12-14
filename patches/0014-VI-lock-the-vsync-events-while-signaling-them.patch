@@ -1,0 +1,76 @@
+From 938a1afa49a46aade29abd0cf668540a50233d56 Mon Sep 17 00:00:00 2001
+From: BitRanger <240582311+BitRanger404@users.noreply.github.com>
+Date: Wed, 21 Oct 2026 19:28:27 +0000
+Subject: [PATCH 14/15] VI: lock the vsync events while signaling them
+
+The vsync thread walked each display's set of vsync events without a lock,
+while services link and unlink theirs under the container lock. A display
+service unlinks its event when it is destroyed, such as when an applet
+closes, so the walk could read a set node that was being erased or an
+event that was gone: a native crash in VsyncManager::SignalVsync on the
+VSyncThread (null pointer dereference). It reproduced at the start of a
+game that shows the error applet for no network connection and then loads
+a save.
+
+Guard the events with a lock in the conductor, taken when linking,
+unlinking and signaling.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit c34df1df75fe92e30078a7c5a1d50a5132a6227d)
+---
+ src/core/hle/service/vi/conductor.cpp | 3 +++
+ src/core/hle/service/vi/conductor.h   | 4 ++++
+ 2 files changed, 7 insertions(+)
+
+diff --git a/src/core/hle/service/vi/conductor.cpp b/src/core/hle/service/vi/conductor.cpp
+index fd7233cf93..74405fb755 100644
+--- a/src/core/hle/service/vi/conductor.cpp
++++ b/src/core/hle/service/vi/conductor.cpp
+@@ -62,12 +62,14 @@ Conductor::~Conductor() {
+ }
+ 
+ void Conductor::LinkVsyncEvent(u64 display_id, Event* event) {
++    std::scoped_lock lk{m_vsync_events_lock};
+     if (auto it = m_vsync_managers.find(display_id); it != m_vsync_managers.end()) {
+         it->second.LinkVsyncEvent(event);
+     }
+ }
+ 
+ void Conductor::UnlinkVsyncEvent(u64 display_id, Event* event) {
++    std::scoped_lock lk{m_vsync_events_lock};
+     if (auto it = m_vsync_managers.find(display_id); it != m_vsync_managers.end()) {
+         it->second.UnlinkVsyncEvent(event);
+     }
+@@ -79,6 +81,7 @@ void Conductor::ProcessVsync() {
+ 
+     for (auto& [display_id, manager] : m_vsync_managers) {
+         m_container.ComposeOnDisplay(&m_swap_interval, &m_compose_speed_scale, display_id);
++        std::scoped_lock lk{m_vsync_events_lock};
+         manager.SignalVsync(m_system.Kernel());
+     }
+ }
+diff --git a/src/core/hle/service/vi/conductor.h b/src/core/hle/service/vi/conductor.h
+index fdccd48670..255a86ea36 100644
+--- a/src/core/hle/service/vi/conductor.h
++++ b/src/core/hle/service/vi/conductor.h
+@@ -7,6 +7,7 @@
+ #pragma once
+ 
+ #include <memory>
++#include <mutex>
+ #include "common/container/unordered_map.h"
+ 
+ #include "common/common_types.h"
+@@ -50,6 +51,9 @@ private:
+     Core::System& m_system;
+     Container& m_container;
+     ::Common::unordered_map<u64, VsyncManager> m_vsync_managers;
++    // Guards the managers' vsync events: the vsync thread signals them while services link and
++    // unlink theirs (a display service unlinks its event when it is destroyed).
++    std::mutex m_vsync_events_lock;
+     std::shared_ptr<Core::Timing::EventType> m_event;
+     Common::Event m_signal;
+     std::jthread m_thread;
+-- 
+2.43.0
+

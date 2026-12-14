@@ -12,8 +12,9 @@ It is Eden nightly, plus the emulator-side changes from [Lemon](https://github.c
 
 | Release | What it is | Use it for |
 |---|---|---|
-| `s25-e6bedeeef9-r4` | Main series 0001-0011 | Stable, everyday use |
-| `s25-e6bedeeef9-r5-prova` (pre-release) | Main series 0001-0012 + both experimental patches | Testing; may glitch |
+| `s25-e6bedeeef9-r6` (latest) | Stable: main series 0001-0015 | Everyday use |
+| `s25-e6bedeeef9-r4` | Earlier stable: 0001-0011 | Fallback |
+| `s25-e6bedeeef9-r5-prova` (pre-release) | 0001-0012 + both experimental patches | Testing; may glitch |
 
 Each release has one APK, `app-mainline-release.apk`.
 
@@ -35,13 +36,16 @@ Each release has one APK, `app-mainline-release.apk`.
 | 0010 Quad shuffles | Lemon `167eb5934b` + `eaa4f4791b`, ported | Folds in-quad `SHFL.IDX` into quad broadcasts and uses native derivatives: fixes stripes on Adreno | low-medium |
 | 0011 Fence acquire | Lemon `23a93b038c` (puller part) | Doesn't drain the GPU for a fence whose value is already reached | low |
 | 0012 Gather rounding | Lemon `8d62cd2dc0` | Maxwell's subpixel gather rounding on Turnip too: fixes the 64x64 shadow squares in Zelda TOTK | low |
+| 0013 NCE TLS registers | Lemon `705854731a` | A thread whose first run is cut short keeps its TLS registers instead of getting 0, which made the game abort | low |
+| 0014 Vsync event lock | Lemon `c34df1df75` | Locks the vsync events while signalling them: fixes a crash when an applet (e.g. the no-network error) closes | low |
+| 0015 NCE illegal instruction | Lemon `812955386d` | A game thread that runs an illegal instruction is stopped and logged instead of closing the whole app (seen when closing games) | low |
 
 ### Experimental (`patches-prova/`, only when the build's "prova" box is ticked)
 
 | Patch | Source | What it does | Risk |
 |---|---|---|---|
-| 0005 Conditional rendering | mine | Lets Turnip use host conditional rendering again, so the GPU skips hidden draws | medium: Eden turned it off for Turnip glitches |
-| 0013 Volatile pages | Lemon `3a979a33ee`, rewritten for Eden's memory code | A page the game rewrites every frame stops faulting on each write; the GPU caches over it are invalidated before each command list and present. Lemon measured up to about two CPU cores saved in one game | medium-high: stale data or glitches for a frame are possible |
+| P1 Conditional rendering | mine | Lets Turnip use host conditional rendering again, so the GPU skips hidden draws | medium: Eden turned it off for Turnip glitches |
+| P2 Volatile pages | Lemon `3a979a33ee`, rewritten for Eden's memory code | A page the game rewrites every frame stops faulting on each write; the GPU caches over it are invalidated before each command list and present. Lemon measured up to about two CPU cores saved in one game | medium-high: stale data or glitches for a frame are possible |
 
 ## Install
 
@@ -64,6 +68,8 @@ Actions → **Build Eden S25** → Run workflow. Inputs:
 
 - `eden_ref`: an Eden mirror commit, as a **full SHA** (or `master`)
 - `prova`: also apply `patches-prova/` (the release is then marked as a pre-release with a `-prova` suffix)
+
+- `titolo`: optional release title
 
 The workflow only runs when started by hand; pushes don't start it. A build takes about 50-60 minutes.
 
