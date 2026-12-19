@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ghael-V <ghael_v@outlook.es>
+Date: Wed, 16 Dec 2026 14:45:18 +0100
+Subject: [PATCH] Stop the texture decode worker before freeing its decode
+ contexts
+
+A decode job writes into its AsyncDecodeContext through a raw pointer. The
+contexts were declared after the worker, so they were destroyed first: a game
+closed while a texture was still decoding let the job write into freed memory.
+The contexts are now declared first, so the worker stops before they go.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/video_core/texture_cache/texture_cache_base.h | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/video_core/texture_cache/texture_cache_base.h b/src/video_core/texture_cache/texture_cache_base.h
+index 7fb1a9e38..3f2cf801c 100644
+--- a/src/video_core/texture_cache/texture_cache_base.h
++++ b/src/video_core/texture_cache/texture_cache_base.h
+@@ -523,9 +523,11 @@ private:
+     u64 modification_tick = 0;
+     u64 frame_tick = 0;
+ 
++    // Declared before the worker so it outlives it: the worker's jobs write into these contexts,
++    // and members are destroyed in reverse order, so the worker stops first.
++    std::vector<std::unique_ptr<AsyncDecodeContext>> async_decodes;
+     Common::ThreadWorker texture_decode_worker{1, "TextureDecoder", {},
+                                                Common::ThreadPlacement::Efficiency};
+-    std::vector<std::unique_ptr<AsyncDecodeContext>> async_decodes;
+ 
+     std::deque<PendingUnswizzle> unswizzle_queue;
+     u8 current_unswizzle_frame;
+-- 
+2.43.0
+

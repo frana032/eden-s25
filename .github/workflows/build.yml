@@ -85,7 +85,12 @@ jobs:
           TAG="s25-${EDEN_SHA}-r${{ github.run_number }}"
           [ "${{ inputs.prova }}" = "true" ] && TAG="${TAG}-prova"
           ls eden/artifacts
+          if [ -f s25/RELEASE_NOTES.md ] && [ "${{ inputs.prova }}" != "true" ]; then
+            NOTES_ARGS=(--notes-file s25/RELEASE_NOTES.md)
+          else
+            NOTES_ARGS=(--notes "Eden ${EDEN_SHA} + patch S25. Prova: ${{ inputs.prova }}")
+          fi
           gh release create "$TAG" eden/artifacts/*.apk \
             --repo "$GITHUB_REPOSITORY" --title "${TITOLO:-$TAG}" \
-            --notes "Eden ${EDEN_SHA} + patch S25. Prova: ${{ inputs.prova }}" \
+            "${NOTES_ARGS[@]}" \
             $([ "${{ inputs.prova }}" = "true" ] && echo --prerelease)

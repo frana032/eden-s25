@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ghael-V <ghael_v@outlook.es>
+Date: Wed, 16 Dec 2026 21:19:03 +0100
+Subject: [PATCH] Memory: pick the NCE direct mapping again for every program
+
+The emulated memory outlives the program, but switching it to direct
+mapping for a natively executed (NCE) program was one-way. A program
+started afterwards without NCE (a 36-bit title such as Mario Kart 8
+Deluxe v0, or the same game after changing the CPU backend) had every map
+and unmap fail with mmap EINVAL and leaked memory on each start. Seen in a
+user log as thousands of "assert mmap: Invalid argument" lines after
+several restarts of Borderlands 2.
+
+Each program load now enables or disables the direct mapping to match its
+own NCE state.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+(cherry picked from Lemon commit fb5fc1415, adapted to Eden e6bedeeef9)
+---
+ src/common/host_memory.cpp                    | 19 ++++++++++++++++++-
+ src/common/host_memory.h                      |  5 +++++
+ .../loader/deconstructed_rom_directory.cpp    |  7 ++++++-
+ src/core/loader/nro.cpp                       |  4 +++-
+ 4 files changed, 32 insertions(+), 3 deletions(-)
+
+diff --git a/src/common/host_memory.cpp b/src/common/host_memory.cpp
+index 75a9da80e..2e3d27f4e 100644
+--- a/src/common/host_memory.cpp
++++ b/src/common/host_memory.cpp
+@@ -236,6 +236,8 @@ public:
+         UNREACHABLE();
+     }
+ 
++    void DisableDirectMappedAddress() {}
++
+     const size_t backing_size; ///< Size of the backing memory in bytes
+     const size_t virtual_size; ///< Size of the virtual address placeholder in bytes
+ 
+@@ -651,6 +653,10 @@ public:
+         virtual_base = nullptr;
+     }
+ 
++    void DisableDirectMappedAddress() {
++        virtual_base = virtual_map_base;
++    }
++
+     const size_t backing_size; ///< Size of the backing memory in bytes
+     const size_t virtual_size; ///< Size of the virtual address placeholder in bytes
+ 
+@@ -796,9 +802,20 @@ void HostMemory::ClearBackingRegion(size_t physical_offset, size_t length, u32 f
+ 
+ void HostMemory::EnableDirectMappedAddress() {
+ #if !(defined(__OPENORBIS__) || defined(__managarm__))
+-    if (impl) {
++    if (impl && !direct_mapped) {
+         impl->EnableDirectMappedAddress();
+         virtual_size += reinterpret_cast<uintptr_t>(virtual_base);
++        direct_mapped = true;
++    }
++#endif
++}
++
++void HostMemory::DisableDirectMappedAddress() {
++#if !(defined(__OPENORBIS__) || defined(__managarm__))
++    if (impl && direct_mapped) {
++        impl->DisableDirectMappedAddress();
++        virtual_size -= reinterpret_cast<uintptr_t>(virtual_base);
++        direct_mapped = false;
+     }
+ #endif
+ }
+diff --git a/src/common/host_memory.h b/src/common/host_memory.h
+index a7fd0532b..ff62335ee 100644
+--- a/src/common/host_memory.h
++++ b/src/common/host_memory.h
+@@ -52,6 +52,10 @@ public:
+ 
+     void EnableDirectMappedAddress();
+ 
++    /// Back to the placeholder mapping after a natively executed (NCE) program. The mode is
++    /// chosen per program load, so a program run without NCE after one run with it maps again.
++    void DisableDirectMappedAddress();
++
+     void ClearBackingRegion(size_t physical_offset, size_t length, u32 fill_value);
+ 
+     [[nodiscard]] u8* BackingBasePointer() noexcept {
+@@ -75,6 +79,7 @@ public:
+ private:
+     size_t backing_size{};
+     size_t virtual_size{};
++    bool direct_mapped{false};
+ 
+ #if !(defined(__OPENORBIS__) || defined(__managarm__))
+     // Low level handler for the platform dependent memory routines
+diff --git a/src/core/loader/deconstructed_rom_directory.cpp b/src/core/loader/deconstructed_rom_directory.cpp
+index 6860d4391..c39d43277 100644
+--- a/src/core/loader/deconstructed_rom_directory.cpp
++++ b/src/core/loader/deconstructed_rom_directory.cpp
+@@ -224,12 +224,17 @@ AppLoader_DeconstructedRomDirectory::LoadResult AppLoader_DeconstructedRomDirect
+     }
+ 
+     // Enable direct memory mapping in case of NCE.
++    // The memory outlives the program, so a previous NCE program may have left it direct
++    // mapped: without NCE every mapping would then fail (mmap EINVAL) and leak.
+     const u64 fastmem_base = [&]() -> size_t {
++        auto& buffer = system.DeviceMemory().buffer;
+         if (is_application && Settings::IsNceEnabled()) {
+-            auto& buffer = system.DeviceMemory().buffer;
+             buffer.EnableDirectMappedAddress();
+             return reinterpret_cast<u64>(buffer.VirtualBasePointer());
+         }
++        if (is_application) {
++            buffer.DisableDirectMappedAddress();
++        }
+         return 0;
+     }();
+ 
+diff --git a/src/core/loader/nro.cpp b/src/core/loader/nro.cpp
+index 4ba4bde0b..953743201 100644
+--- a/src/core/loader/nro.cpp
++++ b/src/core/loader/nro.cpp
+@@ -265,12 +265,14 @@ static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
+ #endif
+ 
+     // Enable direct memory mapping in case of NCE.
++    // See deconstructed_rom_directory.cpp: the mode is chosen again for every program.
+     const u64 fastmem_base = [&]() -> size_t {
++        auto& buffer = system.DeviceMemory().buffer;
+         if (Settings::IsNceEnabled()) {
+-            auto& buffer = system.DeviceMemory().buffer;
+             buffer.EnableDirectMappedAddress();
+             return reinterpret_cast<u64>(buffer.VirtualBasePointer());
+         }
++        buffer.DisableDirectMappedAddress();
+         return 0;
+     }();
+ 
+-- 
+2.43.0
+

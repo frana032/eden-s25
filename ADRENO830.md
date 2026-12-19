@@ -1,6 +1,6 @@
 # Eden nightly + Lemon + patch mie, solo per Adreno 830 (S25, Turnip)
 
-Base: Eden master (mirror) e6bedeeef9, 11 dicembre 2026.
+Base: Eden master (mirror) e6bedeeef9, 11 dicembre 2026 (anche per la r7).
 Lemon (Ghael-V/Lemon-Project, v1.7.1) è un fork Android di Eden staccato a metà settembre 2026: ho confrontato le sue modifiche lato emulatore con Eden nightly e portato quelle che servono all'830.
 Licenza: Eden e Lemon sono entrambi GPL-3.0-or-later.
 
@@ -46,6 +46,19 @@ Eden nightly dopo l'11 dicembre: solo modifiche desktop e il porting ai moduli C
 - **0015 Istruzione illegale in NCE** (Lemon 812955386d): il thread del gioco si ferma e finisce nel log invece di chiudere l'app (capitava chiudendo i giochi). Rischio basso.
 
 Già in Eden, non servono: interrupt doppi NCE (#4530), draw con effetti collaterali con shader asincroni (#4639), ordine di chiusura del renderer. Scartata la 31f56ab99a di Lemon: aiuta solo con GPU sincrona, e in Eden la GPU asincrona è già attiva di default.
+
+## Round 4 (release stabile r7, 19 dicembre)
+
+Eden master fino al 17 dicembre: 12 commit, quasi tutti desktop, traduzioni e moduli C++20. Presi i due che servono su Android. La base resta e6bedeeef9 perché il resto porterebbe dentro i moduli C++20 e la sovrapposizione del file system #4890 (tocca i file, vicino ai salvataggi). Lemon è passato da 1.7.1 a 2.1.0: quasi tutto online e amici, poche correzioni dell'emulatore.
+
+- **0016 Ordine delle query di occlusione** (Eden #4736): con fence Immediate i risultati di occlusione arrivano prima dei segnali che li seguono. Corregge lampeggi. Rischio basso.
+- **0017 Menu laterale e Start** (Eden #4926): solo interfaccia Android. Rischio basso.
+- **0018 Decoder delle texture** (Lemon 9072248e3): ordine dei membri, il worker si ferma prima dei contesti. Rischio basso.
+- **0019 Unmap senza gare** (Lemon 3fcd0198e): da nvservices niente flush del deferred clear, framebuffer distrutti in TickFrame. Rischio basso.
+- **0020 Mappatura diretta NCE per ogni programma** (Lemon fb5fc1415, adattata): con NCE sempre acceso non cambia nulla. Rischio basso.
+- **0021 Due crash Android** (Lemon e93c23dde): gestore driver dopo una schermata ricreata, primo avvio. Aggiunta anche la guardia sui pulsanti che Lemon aveva già. Rischio basso.
+
+Lasciate fuori: 65fd4bea6 (miniature dei salvataggi), 36b81cdef (passaggio compute in più per ogni dispatch indiretto), 54b4b5dcd (riscrittura della shared memory nel ricompilatore). Già in Eden: npad (movimento e connessione), effetti audio, transform feedback.
 
 ## Da Lemon scartato
 

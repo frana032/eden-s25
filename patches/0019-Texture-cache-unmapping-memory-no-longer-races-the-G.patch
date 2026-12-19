@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ghael-V <ghael_v@outlook.es>
+Date: Wed, 16 Dec 2026 21:42:43 +0100
+Subject: [PATCH] Texture cache: unmapping memory no longer races the GPU
+ thread's submission
+
+UnmapMemory runs on the guest's nvservices thread. Deleting an image there
+removed its framebuffers, and RemoveFramebuffers flushed the scheduler's
+deferred clear, recording into the Vulkan command chunk while the GPU
+thread was dispatching it. Seen on the Odin 2 while switching games in one
+process: SIGSEGV in Scheduler::BeginRenderPassImpl at the chunk pointer
+(null between DispatchWork's push and AcquireNewChunk), from
+nvhost_as_gpu::UnmapBuffer.
+
+From the service thread, those framebuffers now only leave the lookup map;
+they stay in place (a deferred clear may point at one) and TickFrame
+flushes the deferred clear and destroys them on the GPU thread.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+(cherry picked from Lemon commit 3fcd0198e)
+---
+ src/video_core/texture_cache/texture_cache.h  | 25 +++++++++++++++++--
+ .../texture_cache/texture_cache_base.h        | 12 +++++++++
+ 2 files changed, 35 insertions(+), 2 deletions(-)
+
+diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/texture_cache/texture_cache.h
+index f9750384f..152eb3e08 100644
+--- a/src/video_core/texture_cache/texture_cache.h
++++ b/src/video_core/texture_cache/texture_cache.h
+@@ -177,6 +177,7 @@ void TextureCache<P>::TickFrame() {
+     if (total_used_memory > minimum_memory) {
+         RunGarbageCollector();
+     }
++    SentenceUnmappedFramebuffers();
+     sentenced_images.Tick();
+     sentenced_framebuffers.Tick();
+     sentenced_image_view.Tick();
+@@ -701,6 +702,7 @@ template <class P>
+ void TextureCache<P>::UnmapMemory(DAddr cpu_addr, size_t size) {
+     boost::container::small_vector<ImageId, 16> deleted_images;
+     ForEachImageInRegion(cpu_addr, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
++    unmapping_from_service = true;
+     for (const ImageId id : deleted_images) {
+         Image& image = slot_images[id];
+         if (True(image.flags & ImageFlagBits::Tracked)) {
+@@ -709,6 +711,7 @@ void TextureCache<P>::UnmapMemory(DAddr cpu_addr, size_t size) {
+         UnregisterImage(id);
+         DeleteImage(id);
+     }
++    unmapping_from_service = false;
+ }
+ 
+ template <class P>
+@@ -2499,7 +2502,9 @@ void TextureCache<P>::RemoveImageViewReferences(std::span<const ImageViewId> rem
+ 
+ template <class P>
+ void TextureCache<P>::RemoveFramebuffers(std::span<const ImageViewId> removed_views) {
+-    runtime.FlushDeferredClear();
++    if (!unmapping_from_service) {
++        runtime.FlushDeferredClear();
++    }
+     auto it = framebuffers.begin();
+     while (it != framebuffers.end()) {
+         if (it->first.Contains(removed_views)) {
+@@ -2509,7 +2514,11 @@ void TextureCache<P>::RemoveFramebuffers(std::span<const ImageViewId> removed_vi
+                 last_framebuffer_id = {};
+                 last_framebuffer_serial = 0;
+             }
+-            sentenced_framebuffers.Push(std::move(slot_framebuffers[framebuffer_id]));
++            if (unmapping_from_service) {
++                unmapped_framebuffers.push_back(framebuffer_id);
++            } else {
++                sentenced_framebuffers.Push(std::move(slot_framebuffers[framebuffer_id]));
++            }
+             it = framebuffers.erase(it);
+         } else {
+             ++it;
+@@ -2517,6 +2526,18 @@ void TextureCache<P>::RemoveFramebuffers(std::span<const ImageViewId> removed_vi
+     }
+ }
+ 
++template <class P>
++void TextureCache<P>::SentenceUnmappedFramebuffers() {
++    if (unmapped_framebuffers.empty()) {
++        return;
++    }
++    runtime.FlushDeferredClear();
++    for (const FramebufferId framebuffer_id : unmapped_framebuffers) {
++        sentenced_framebuffers.Push(std::move(slot_framebuffers[framebuffer_id]));
++    }
++    unmapped_framebuffers.clear();
++}
++
+ template <class P>
+ void TextureCache<P>::MarkModification(ImageBase& image) noexcept {
+     image.flags |= ImageFlagBits::GpuModified;
+diff --git a/src/video_core/texture_cache/texture_cache_base.h b/src/video_core/texture_cache/texture_cache_base.h
+index 3f2cf801c..118c5d06a 100644
+--- a/src/video_core/texture_cache/texture_cache_base.h
++++ b/src/video_core/texture_cache/texture_cache_base.h
+@@ -395,6 +395,9 @@ private:
+     /// Remove framebuffers using the given image views from the cache
+     void RemoveFramebuffers(std::span<const ImageViewId> removed_views);
+ 
++    /// Destroys the framebuffers that UnmapMemory took out of use, on the GPU thread.
++    void SentenceUnmappedFramebuffers();
++
+     /// Mark an image as modified from the GPU
+     void MarkModification(ImageBase& image) noexcept;
+ 
+@@ -515,6 +518,15 @@ private:
+     DelayedDestructionRing<ImageView, TICKS_TO_DESTROY> sentenced_image_view;
+     DelayedDestructionRing<Framebuffer, TICKS_TO_DESTROY> sentenced_framebuffers;
+ 
++    // UnmapMemory runs on the guest's service threads (nvservices), while the GPU thread may be
++    // recording or submitting on the Vulkan scheduler without the texture cache lock. Removing a
++    // framebuffer there must not touch the scheduler (flushing a deferred clear raced with the
++    // GPU thread's submission and crashed on a null command chunk), and must not move the
++    // framebuffer either, because a deferred clear may still point at it. Those framebuffers leave
++    // the lookup map at once and are destroyed from TickFrame, after the deferred clear is flushed.
++    bool unmapping_from_service{false};
++    std::vector<FramebufferId> unmapped_framebuffers;
++
+     ::Common::unordered_map<GPUVAddr, ImageAllocId> image_allocs_table;
+ 
+     Common::ScratchBuffer<u8> swizzle_data_buffer;
+-- 
+2.43.0
+

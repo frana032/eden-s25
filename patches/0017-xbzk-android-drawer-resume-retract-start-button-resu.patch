@@ -1,0 +1,296 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xbzk <xbzk@eden-emu.dev>
+Date: Thu, 17 Dec 2026 15:26:38 +0100
+Subject: [PATCH] 
+ xbzk/android-drawer-resume-retract-start-button-resume-and-quick-menu-invert-buttons-fix
+ (#4926)
+
+- [x] I have read and followed the [Contribution Guidelines](https://git.eden-emu.dev/eden-emu/eden/src/branch/master/CONTRIBUTING.md#code-contributions).
+- [x] I have read and followed the [Coding Guidelines](https://git.eden-emu.dev/eden-emu/eden/src/branch/master/docs/policies/Coding.md) to the best of my ability.
+- [x] I have read and followed the [website policy](https://git.eden-emu.dev/eden-emu/site-policy).
+- [x] I affirm that the content of this pull request body was written and submitted entirely by me, in my own words, and not by an AI agent or LLM.
+- [ ] I affirm that I did not read any of this, and understand that my pull request will be closed if I check this box.
+- [x] I affirm that, by submitting this pull request, I am responsible for all of the changes contained within these commits.
+
+-------------------
+
+Yeah, branch name is a mess.
+Some easy tasks to boost moral:
+-Tapping "Resume game" also retracts drawer, coz that's what you willl want to do when you resume the game;
+-Added feature to Resume game by pressing Start on any controller, coz yeah it is very common for those who use joypads to need to resume from some interruption after already away from phone;
+-Fixed a bug of "Invert Confirm/Cancel buttons" feature where after opening quick settings drawer, the next B button press would open Settings drawer instead.
+-Fixed Quick settings drawer not being considered for Confirm/Cancel inversion.
+
+Reviewed-on: https://git.eden-emu.dev/eden-emu/eden/pulls/4926
+Reviewed-by: Pavel Barabanov <pavelbarabanov94@gmail.com>
+(cherry picked from commit d0429c78eb25373066c2936b1053f3fd69518507)
+---
+ .../yuzu_emu/activities/EmulationActivity.kt  | 25 +++++++++
+ .../yuzu_emu/fragments/EmulationFragment.kt   | 51 ++++++++++++++-----
+ .../utils/ControllerNavigationGlobalHook.kt   | 44 ++++++++--------
+ 3 files changed, 85 insertions(+), 35 deletions(-)
+
+diff --git a/src/android/app/src/main/java/org/yuzu/yuzu_emu/activities/EmulationActivity.kt b/src/android/app/src/main/java/org/yuzu/yuzu_emu/activities/EmulationActivity.kt
+index aaabcc95b..9df06d410 100644
+--- a/src/android/app/src/main/java/org/yuzu/yuzu_emu/activities/EmulationActivity.kt
++++ b/src/android/app/src/main/java/org/yuzu/yuzu_emu/activities/EmulationActivity.kt
+@@ -90,6 +90,7 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
+     private val actionUnmute = "ACTION_EMULATOR_UNMUTE"
+ 
+     private val emulationViewModel: EmulationViewModel by viewModels()
++    private val consumedStartDevices = mutableSetOf<Int>()
+ 
+     private var foregroundService: Intent? = null
+     private val mainHandler = Handler(Looper.getMainLooper())
+@@ -415,6 +416,29 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
+             return super.dispatchKeyEvent(event)
+         }
+ 
++        if (isControllerInput && event.keyCode == KeyEvent.KEYCODE_BUTTON_START) {
++            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
++                consumedStartDevices.remove(event.deviceId)
++            }
++            if (consumedStartDevices.contains(event.deviceId)) {
++                if (event.action == KeyEvent.ACTION_UP) {
++                    consumedStartDevices.remove(event.deviceId)
++                }
++                return true
++            }
++            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
++                val navHostFragment =
++                    supportFragmentManager.findFragmentById(R.id.fragment_container) as? NavHostFragment
++                val emulationFragment =
++                    navHostFragment?.childFragmentManager?.primaryNavigationFragment as? EmulationFragment
++                if (emulationFragment?.onControllerStartPressed() == true) {
++                    consumedStartDevices.add(event.deviceId)
++                    notifyControllerInput()
++                    return true
++                }
++            }
++        }
++
+         if (emulationViewModel.drawerOpen.value) {
+             return super.dispatchKeyEvent(event)
+         }
+@@ -472,6 +496,7 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
+     }
+ 
+     override fun onInputDeviceRemoved(deviceId: Int) {
++        consumedStartDevices.remove(deviceId)
+         InputHandler.updateControllerData()
+         notifyPhysicalControllerState()
+     }
+diff --git a/src/android/app/src/main/java/org/yuzu/yuzu_emu/fragments/EmulationFragment.kt b/src/android/app/src/main/java/org/yuzu/yuzu_emu/fragments/EmulationFragment.kt
+index 61a62774c..3bcb5eeab 100644
+--- a/src/android/app/src/main/java/org/yuzu/yuzu_emu/fragments/EmulationFragment.kt
++++ b/src/android/app/src/main/java/org/yuzu/yuzu_emu/fragments/EmulationFragment.kt
+@@ -754,6 +754,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
+ 
+         binding.drawerLayout.addDrawerListener(object : DrawerListener {
+             override fun onDrawerSlide(drawerView: View, slideOffset: Float) {
++                emulationViewModel.setDrawerOpen(isAnyDrawerVisible())
+                 binding.surfaceInputOverlay.dispatchTouchEvent(
+                     MotionEvent.obtain(
+                         SystemClock.uptimeMillis(),
+@@ -768,7 +769,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
+ 
+             override fun onDrawerOpened(drawerView: View) {
+                 binding.drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_UNLOCKED)
+-                binding.inGameMenu.requestFocus()
++                drawerView.requestFocus()
+                 emulationViewModel.setDrawerOpen(true)
+                 updateQuickOverlayMenuEntry(BooleanSetting.SHOW_INPUT_OVERLAY.getBoolean())
+                 if (drawerView == binding.inGameMenu) {
+@@ -781,8 +782,12 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
+             }
+ 
+             override fun onDrawerClosed(drawerView: View) {
+-                binding.drawerLayout.setDrawerLockMode(IntSetting.LOCK_DRAWER.getInt())
+-                emulationViewModel.setDrawerOpen(false)
++                val drawerVisible = isAnyDrawerVisible()
++                emulationViewModel.setDrawerOpen(drawerVisible)
++                if (!drawerVisible) {
++                    binding.drawerLayout.setDrawerLockMode(IntSetting.LOCK_DRAWER.getInt())
++                    binding.surfaceInputOverlay.requestFocus()
++                }
+             }
+ 
+             override fun onDrawerStateChanged(newState: Int) {
+@@ -838,8 +843,8 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
+                         resumeEmulationFromUi()
+                     } else {
+                         pauseEmulationAndCaptureFrame()
++                        binding.inGameMenu.requestFocus()
+                     }
+-                    binding.inGameMenu.requestFocus()
+                     true
+                 }
+ 
+@@ -988,7 +993,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
+                     if (!NativeLibrary.isRunning()) {
+                         return
+                     }
+-                    emulationViewModel.setDrawerOpen(!binding.drawerLayout.isOpen)
++                    emulationViewModel.setDrawerOpen(!isAnyDrawerVisible())
+                 }
+             }
+         )
+@@ -1090,17 +1095,19 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
+         }
+         emulationViewModel.drawerOpen.collect(viewLifecycleOwner) {
+             if (it) {
+-                binding.drawerLayout.open()
+-                binding.inGameMenu.requestFocus()
++                if (!isAnyDrawerVisible()) {
++                    binding.drawerLayout.openDrawer(binding.inGameMenu)
++                    binding.inGameMenu.requestFocus()
++                }
+             } else {
+-                binding.drawerLayout.close()
++                binding.drawerLayout.closeDrawers()
+             }
+         }
+         emulationViewModel.programChanged.collect(viewLifecycleOwner) {
+             if (it != 0) {
+                 emulationViewModel.setEmulationStarted(false)
+                 emulationViewModel.setAreShadersBuilt(false)
+-                binding.drawerLayout.close()
++                binding.drawerLayout.closeDrawers()
+                 binding.drawerLayout
+                     .setDrawerLockMode(DrawerLayout.LOCK_MODE_LOCKED_CLOSED)
+                 ViewUtils.hideView(binding.surfaceInputOverlay)
+@@ -1150,9 +1157,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
+         updateScreenLayout()
+         val showInputOverlay = BooleanSetting.SHOW_INPUT_OVERLAY.getBoolean()
+         if (emulationActivity?.isInPictureInPictureMode == true) {
+-            if (b.drawerLayout.isOpen) {
+-                b.drawerLayout.close()
+-            }
++            b.drawerLayout.closeDrawers()
+             if (showInputOverlay) {
+                 b.surfaceInputOverlay.setVisible(visible = false, gone = false)
+             }
+@@ -1379,6 +1384,10 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
+             .toSet()
+     }
+ 
++    private fun isAnyDrawerVisible(): Boolean =
++        binding.drawerLayout.isDrawerVisible(binding.inGameMenu) ||
++            binding.drawerLayout.isDrawerVisible(binding.quickSettingsSheet)
++
+     private fun openQuickSettingsMenu() {
+         binding.drawerLayout.closeDrawer(binding.inGameMenu)
+         binding.drawerLayout.openDrawer(binding.quickSettingsSheet)
+@@ -1481,7 +1490,25 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
+         b.pausedFrameImage.setVisible(bitmap != null)
+     }
+ 
++    fun onControllerStartPressed(): Boolean {
++        val b = _binding ?: return false
++        if (!this::emulationState.isInitialized || emulationViewModel.isEmulationStopping.value) {
++            return false
++        }
++        val isPaused = emulationState.isPaused
++        if (!isPaused && !isAnyDrawerVisible()) {
++            return false
++        }
++        if (isPaused) {
++            resumeEmulationFromUi()
++        } else {
++            b.drawerLayout.closeDrawers()
++        }
++        return true
++    }
++
+     private fun resumeEmulationFromUi() {
++        binding.drawerLayout.closeDrawers()
+         clearPausedFrame()
+         emulationState.resume()
+         updatePauseMenuEntry(emulationState.isPaused)
+diff --git a/src/android/app/src/main/java/org/yuzu/yuzu_emu/utils/ControllerNavigationGlobalHook.kt b/src/android/app/src/main/java/org/yuzu/yuzu_emu/utils/ControllerNavigationGlobalHook.kt
+index 5be60bdbf..4aa122b4d 100644
+--- a/src/android/app/src/main/java/org/yuzu/yuzu_emu/utils/ControllerNavigationGlobalHook.kt
++++ b/src/android/app/src/main/java/org/yuzu/yuzu_emu/utils/ControllerNavigationGlobalHook.kt
+@@ -6,11 +6,13 @@ package org.yuzu.yuzu_emu.utils
+ import android.app.Activity
+ import android.app.Application
+ import android.os.Bundle
++import android.view.Gravity
+ import android.view.InputDevice
+ import android.view.KeyEvent
+ import android.view.View
+ import android.view.Window
+ import androidx.activity.ComponentActivity
++import androidx.drawerlayout.widget.DrawerLayout
+ import org.yuzu.yuzu_emu.NativeLibrary
+ import org.yuzu.yuzu_emu.R
+ import org.yuzu.yuzu_emu.features.settings.model.BooleanSetting
+@@ -56,6 +58,7 @@ object ControllerNavigationGlobalHook {
+         private val delegate: Window.Callback
+     ) : Window.Callback by delegate {
+         private val componentActivity = activity as? ComponentActivity
++        private val gameplayKeyPresses = mutableMapOf<Pair<Int, Int>, Boolean>()
+ 
+         override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+             if (activity.isFinishing || activity.isDestroyed) {
+@@ -69,7 +72,20 @@ object ControllerNavigationGlobalHook {
+             if (!isControllerInput(event) || componentActivity == null) {
+                 return delegate.dispatchKeyEvent(event)
+             }
+-            if (shouldBypassInGameplay()) {
++            if (!isConfirmAction(event.keyCode) && !isBackAction(event.keyCode)) {
++                return delegate.dispatchKeyEvent(event)
++            }
++
++            val key = event.deviceId to event.keyCode
++            val isGameplayInput = if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
++                shouldBypassInGameplay().also { gameplayKeyPresses[key] = it }
++            } else {
++                gameplayKeyPresses[key] ?: shouldBypassInGameplay()
++            }
++            if (event.action == KeyEvent.ACTION_UP) {
++                gameplayKeyPresses.remove(key)
++            }
++            if (isGameplayInput) {
+                 return delegate.dispatchKeyEvent(event)
+             }
+ 
+@@ -118,31 +134,13 @@ object ControllerNavigationGlobalHook {
+                 return false
+             }
+ 
+-            val focused = activity.currentFocus
+-            if (focused != null) {
+-                val inputOverlay = activity.findViewById<View?>(R.id.surface_input_overlay)
+-                if (!isDescendantOf(focused, inputOverlay)) {
+-                    return false
+-                }
+-            }
+-
+-            return true
+-        }
+-
+-        private fun isDescendantOf(view: View, parent: View?): Boolean {
+-            if (parent == null) {
++            if (activity.findViewById<View?>(R.id.done_control_config)?.isShown == true) {
+                 return false
+             }
+ 
+-            var current: View? = view
+-            while (current != null) {
+-                if (current === parent) {
+-                    return true
+-                }
+-                current = current.parent as? View
+-            }
+-
+-            return false
++            val drawerLayout = activity.findViewById<DrawerLayout>(R.id.drawer_layout) ?: return false
++            return !drawerLayout.isDrawerVisible(Gravity.START) &&
++                !drawerLayout.isDrawerVisible(Gravity.END)
+         }
+ 
+         private fun isControllerInput(event: KeyEvent): Boolean {
+-- 
+2.43.0
+

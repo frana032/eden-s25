@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ghael-V <ghael_v@outlook.es>
+Date: Wed, 16 Dec 2026 20:46:36 +0100
+Subject: [PATCH] Android: two crashes from user reports in the setup wizard
+ and driver manager
+
+- The setup wizard could be asked to save its state before its view was
+  made; the warning flags did not exist yet and the app closed. They are
+  now saved only when they exist, and a missing value restores as "not
+  warned".
+- The settings screens that open on their own (driver manager and the
+  rest) lost their navigation graph when Android recreated the activity,
+  so the driver manager's Fetch button closed the app ("No current
+  destination found"). The graph is now set on every start; the restored
+  back stack is kept.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+(cherry picked from Lemon commit e93c23dde, paths moved to org/yuzu/yuzu_emu)
+
+Eden S25: also skip the button states when the view is gone (Lemon guards them since an earlier commit).
+---
+ .../settings/ui/SettingsSubscreenActivity.kt    | 17 +++++++++--------
+ .../yuzu/yuzu_emu/fragments/SetupFragment.kt    | 17 +++++++++++++----
+ 2 files changed, 22 insertions(+), 12 deletions(-)
+
+diff --git a/src/android/app/src/main/java/org/yuzu/yuzu_emu/features/settings/ui/SettingsSubscreenActivity.kt b/src/android/app/src/main/java/org/yuzu/yuzu_emu/features/settings/ui/SettingsSubscreenActivity.kt
+index 8c0d6d055..924aeb603 100644
+--- a/src/android/app/src/main/java/org/yuzu/yuzu_emu/features/settings/ui/SettingsSubscreenActivity.kt
++++ b/src/android/app/src/main/java/org/yuzu/yuzu_emu/features/settings/ui/SettingsSubscreenActivity.kt
+@@ -58,14 +58,15 @@ class SettingsSubscreenActivity : AppCompatActivity() {
+ 
+         val navHostFragment =
+             supportFragmentManager.findFragmentById(R.id.fragment_container) as NavHostFragment
+-        if (savedInstanceState == null) {
+-            val navController = navHostFragment.navController
+-            val navGraph = navController.navInflater.inflate(
+-                R.navigation.settings_subscreen_navigation
+-            )
+-            navGraph.setStartDestination(resolveStartDestination())
+-            navController.setGraph(navGraph, createStartDestinationArgs())
+-        }
++        // Set the graph on every start: it was set from code, so the NavController does not
++        // keep it across a recreated activity, and without it every navigate() throws
++        // "No current destination found". The restored back stack is kept.
++        val navController = navHostFragment.navController
++        val navGraph = navController.navInflater.inflate(
++            R.navigation.settings_subscreen_navigation
++        )
++        navGraph.setStartDestination(resolveStartDestination())
++        navController.setGraph(navGraph, createStartDestinationArgs())
+ 
+         WindowCompat.setDecorFitsSystemWindows(window, false)
+ 
+diff --git a/src/android/app/src/main/java/org/yuzu/yuzu_emu/fragments/SetupFragment.kt b/src/android/app/src/main/java/org/yuzu/yuzu_emu/fragments/SetupFragment.kt
+index fd59304eb..e27dfa6f2 100644
+--- a/src/android/app/src/main/java/org/yuzu/yuzu_emu/fragments/SetupFragment.kt
++++ b/src/android/app/src/main/java/org/yuzu/yuzu_emu/fragments/SetupFragment.kt
+@@ -377,7 +377,8 @@ class SetupFragment : Fragment() {
+         if (savedInstanceState != null) {
+             val nextIsVisible = savedInstanceState.getBoolean(KEY_NEXT_VISIBILITY)
+             val backIsVisible = savedInstanceState.getBoolean(KEY_BACK_VISIBILITY)
+-            hasBeenWarned = savedInstanceState.getBooleanArray(KEY_HAS_BEEN_WARNED)!!
++            hasBeenWarned = savedInstanceState.getBooleanArray(KEY_HAS_BEEN_WARNED)
++                ?: BooleanArray(pages.size)
+ 
+             if (nextIsVisible) {
+                 binding.buttonNext.visibility = View.VISIBLE
+@@ -400,9 +401,17 @@ class SetupFragment : Fragment() {
+ 
+     override fun onSaveInstanceState(outState: Bundle) {
+         super.onSaveInstanceState(outState)
+-        outState.putBoolean(KEY_NEXT_VISIBILITY, binding.buttonNext.isVisible)
+-        outState.putBoolean(KEY_BACK_VISIBILITY, binding.buttonBack.isVisible)
+-        outState.putBooleanArray(KEY_HAS_BEEN_WARNED, hasBeenWarned)
++        // The fragment can outlive its view (onDestroyView() cleared _binding), and the state
++        // can also be saved before the view exists.
++        if (_binding != null) {
++            outState.putBoolean(KEY_NEXT_VISIBILITY, binding.buttonNext.isVisible)
++            outState.putBoolean(KEY_BACK_VISIBILITY, binding.buttonBack.isVisible)
++        }
++        // The state can be saved before onViewCreated() ran (activity stopped while this
++        // fragment was still being created), so the array may not exist yet.
++        if (::hasBeenWarned.isInitialized) {
++            outState.putBooleanArray(KEY_HAS_BEEN_WARNED, hasBeenWarned)
++        }
+     }
+ 
+     override fun onDestroyView() {
+-- 
+2.43.0
+

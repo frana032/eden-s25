@@ -12,8 +12,9 @@ It is Eden nightly, plus the emulator-side changes from [Lemon](https://github.c
 
 | Release | What it is | Use it for |
 |---|---|---|
-| `s25-e6bedeeef9-r6` (latest) | Stable: main series 0001-0015 | Everyday use |
-| `s25-e6bedeeef9-r4` | Earlier stable: 0001-0011 | Fallback |
+| `s25-e6bedeeef9-r7` (latest) | Stable: main series 0001-0021 | Everyday use |
+| `s25-e6bedeeef9-r6` | Earlier stable: 0001-0015 | Fallback |
+| `s25-e6bedeeef9-r4` | Older stable: 0001-0011 | Fallback |
 | `s25-e6bedeeef9-r5-prova` (pre-release) | 0001-0012 + both experimental patches | Testing; may glitch |
 
 Each release has one APK, `app-mainline-release.apk`.
@@ -39,6 +40,12 @@ Each release has one APK, `app-mainline-release.apk`.
 | 0013 NCE TLS registers | Lemon `705854731a` | A thread whose first run is cut short keeps its TLS registers instead of getting 0, which made the game abort | low |
 | 0014 Vsync event lock | Lemon `c34df1df75` | Locks the vsync events while signalling them: fixes a crash when an applet (e.g. the no-network error) closes | low |
 | 0015 NCE illegal instruction | Lemon `812955386d` | A game thread that runs an illegal instruction is stopped and logged instead of closing the whole app (seen when closing games) | low |
+| 0016 Occlusion query order | Eden master `8aeb5cdd3` (#4736) | With GPU fence behavior Immediate, an occlusion result can no longer reach the game after a later "finished" marker: fixes objects flickering in and out (Ender Magnolia) | low |
+| 0017 Drawer and Start button | Eden master `d0429c78e` (#4926) | Resume game also closes the drawer; Start on a controller resumes the game; fixes the Invert Confirm/Cancel option with the quick settings drawer | low (Android UI only) |
+| 0018 Decode worker order | Lemon `9072248e3` | The texture decode worker stops before its decode contexts are freed: no write into freed memory when a game closes while a texture is decoding | low |
+| 0019 Unmap race | Lemon `3fcd0198e` | Freeing guest GPU memory no longer records into the Vulkan command chunk while the GPU thread submits it: fixes a crash in `BeginRenderPassImpl` | low |
+| 0020 NCE direct mapping | Lemon `fb5fc1415`, adapted | Each program load picks NCE direct mapping again: a game run without NCE after one with NCE (same app session) no longer fails every mapping and leaks memory | low |
+| 0021 Two Android crashes | Lemon `e93c23dde`, paths moved | The driver manager's Fetch button no longer closes the app after Android recreated the screen; the setup wizard no longer crashes when its state is saved early | low (Android UI only) |
 
 ### Experimental (`patches-prova/`, only when the build's "prova" box is ticked)
 
@@ -53,14 +60,14 @@ Each release has one APK, `app-mainline-release.apk`.
 2. Install it. It uses the package `dev.eden.eden_emulator.s25`, so it sits next to the official Eden and has its own data; set up keys, firmware and games again.
 3. In Eden S25, pick the Turnip driver under the GPU driver manager.
 
-The APK is signed with the fixed debug key that ships in Eden's source tree, so every release here has the same signature. A newer release installs as an update over an older one (r4 → r5 → r6), keeping games, saves and settings. Each build has a higher versionCode (Eden derives it from the build time). Android may ask to allow installing from this source.
+The APK is signed with the fixed debug key that ships in Eden's source tree, so every release here has the same signature. A newer release installs as an update over an older one (r4 → r5 → r6 → r7), keeping games, saves and settings. Each build has a higher versionCode (Eden derives it from the build time). Android may ask to allow installing from this source.
 
 ## Recommended settings
 
 - GPU accuracy: Normal; resolution 1x (or 0.75x with Snapdragon GSR where a game is heavy)
 - Try per game: Extended Dynamic State, Vertex Input Dynamic State, Optimized vertex buffers. Eden turns them off on Android because some games break with Turnip; where a game holds up, they cut shader-compile stutter.
 - GPU fence behavior: try Immediate
-- To compare: same scene, same settings, 2-3 minutes with r4 and then r5, watching average and minimum FPS and temperature
+- To compare: same scene, same settings, 2-3 minutes with the previous release and then the new one, watching average and minimum FPS and temperature
 
 ## Build
 
@@ -70,6 +77,8 @@ Actions → **Build Eden S25** → Run workflow. Inputs:
 - `prova`: also apply `patches-prova/` (the release is then marked as a pre-release with a `-prova` suffix)
 
 - `titolo`: optional release title
+
+If `RELEASE_NOTES.md` exists in this repository, the release uses it as its description.
 
 The workflow only runs when started by hand; pushes don't start it. A build takes about 50-60 minutes.
 
