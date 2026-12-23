@@ -1,0 +1,36 @@
+From 58a3ed1ba0e7ea88fc815fe876438fc24fea324e Mon Sep 17 00:00:00 2001
+From: Eden S25 <ci@localhost>
+Date: Wed, 23 Dec 2026 15:11:10 +0000
+Subject: [PATCH 3/3] Test build: install as Eden S25 NPU, next to Eden S25
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/android/app/build.gradle.kts | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/src/android/app/build.gradle.kts b/src/android/app/build.gradle.kts
+index 7293304a4..fdf038cef 100644
+--- a/src/android/app/build.gradle.kts
++++ b/src/android/app/build.gradle.kts
+@@ -182,14 +182,14 @@ android {
+     flavorDimensions.add("version")
+     productFlavors {
+         create("mainline") {
+-            manifestPlaceholders += mapOf("appNameBase" to "Eden S25")
++            manifestPlaceholders += mapOf("appNameBase" to "Eden S25 NPU")
+             dimension = "version"
+             isDefault = true
+             minSdk = 33
+-            // Installs next to the official Eden instead of replacing it.
+-            applicationIdSuffix = ".s25"
++            // Installs next to the official Eden and to Eden S25: its own data, nothing of theirs touched.
++            applicationIdSuffix = ".s25.npu"
+ 
+-            resValue("string", "app_name_suffixed", "Eden S25")
++            resValue("string", "app_name_suffixed", "Eden S25 NPU")
+ 
+             ndk {
+                 abiFilters += listOf("arm64-v8a")
+-- 
+2.43.0
+

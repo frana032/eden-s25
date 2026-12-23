@@ -21,6 +21,10 @@ on:
         description: "Applica anche le patch sperimentali (patches-prova)"
         type: boolean
         default: false
+      npu:
+        description: "Prova NPU: applica patches-npu (app a parte, Eden S25 NPU)"
+        type: boolean
+        default: false
       titolo:
         description: "Titolo della release (vuoto = il tag)"
         required: false
@@ -56,6 +60,10 @@ jobs:
           if [ "${{ inputs.prova }}" = "true" ]; then
             git am --3way ../s25/patches-prova/*.patch
           fi
+          if [ "${{ inputs.npu }}" = "true" ]; then
+            git am --3way ../s25/patches-npu/*.patch
+            ../s25/npu/fetch-sources.sh .
+          fi
 
       - name: Libera spazio e installa glslangValidator
         run: |
@@ -77,6 +85,13 @@ jobs:
         working-directory: eden
         run: .ci/android/build.sh -t standard -b Release
 
+      - name: Copia dell'APK nella run
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: eden/artifacts/*.apk
+          retention-days: 7
+
       - name: Pubblica la release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -84,13 +99,20 @@ jobs:
         run: |
           TAG="s25-${EDEN_SHA}-r${{ github.run_number }}"
           [ "${{ inputs.prova }}" = "true" ] && TAG="${TAG}-prova"
+          PRE=()
+          [ "${{ inputs.prova }}" = "true" ] && PRE=(--prerelease)
+          if [ "${{ inputs.npu }}" = "true" ]; then
+            TAG="${TAG}-prova-npu"
+            PRE=(--prerelease)
+          fi
           ls eden/artifacts
-          if [ -f s25/RELEASE_NOTES.md ] && [ "${{ inputs.prova }}" != "true" ]; then
+          if [ "${{ inputs.npu }}" = "true" ]; then
+            NOTES_ARGS=(--notes-file s25/RELEASE_NOTES_NPU.md)
+          elif [ -f s25/RELEASE_NOTES.md ] && [ "${{ inputs.prova }}" != "true" ]; then
             NOTES_ARGS=(--notes-file s25/RELEASE_NOTES.md)
           else
             NOTES_ARGS=(--notes "Eden ${EDEN_SHA} + patch S25. Prova: ${{ inputs.prova }}")
           fi
           gh release create "$TAG" eden/artifacts/*.apk \
             --repo "$GITHUB_REPOSITORY" --title "${TITOLO:-$TAG}" \
-            "${NOTES_ARGS[@]}" \
-            $([ "${{ inputs.prova }}" = "true" ] && echo --prerelease)
+            "${NOTES_ARGS[@]}" "${PRE[@]}"

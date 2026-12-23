@@ -54,6 +54,18 @@ Each release has one APK, `app-mainline-release.apk`.
 | P1 Conditional rendering | mine | Lets Turnip use host conditional rendering again, so the GPU skips hidden draws | medium: Eden turned it off for Turnip glitches |
 | P2 Volatile pages | Lemon `3a979a33ee`, rewritten for Eden's memory code | A page the game rewrites every frame stops faulting on each write; the GPU caches over it are invalidated before each command list and present. Lemon measured up to about two CPU cores saved in one game | medium-high: stale data or glitches for a frame are possible |
 
+### NPU test (`patches-npu/`, only when the build's "npu" box is ticked)
+
+A separate app, **Eden S25 NPU** (`dev.eden.eden_emulator.s25.npu`), with its own data. It is the main series plus:
+
+| Patch | Source | What it does |
+|---|---|---|
+| 0001 Lossless Scaling 3.3 | mine; translator from [Droid Deck](https://github.com/Droid-Deck/DroidDeck) (PR #4599) and DXVK | Accepts a `Lossless.dll` whose shaders are D3D11 bytecode only, by translating them on the phone |
+| 0002 NPU test | mine; engine from [lsfg-hexagon](https://github.com/daniel-h-0/lsfg-hexagon) | Settings > Lossless Scaling > Test the NPU: says whether the phone lets Eden open its Hexagon NPU and, with the DLL installed, how long a frame's motion estimation takes there |
+| 0003 Package | mine | Installs next to Eden S25 |
+
+Games do not use the NPU yet: frame generation still runs on the GPU. `npu/fetch-sources.sh` takes the third-party sources from pinned commits; `npu/libthorflow_skel.so` is lsfg-hexagon's `build_dsp.sh` at commit `984b772a` (Ubuntu 24.04's clang-18 and lld-18, SHA-256 `ad59bdfd...`). `Lossless.dll` is not here and is not in any release: it is a paid program, bring your own copy.
+
 ## Install
 
 1. Download the APK from a release.
@@ -87,5 +99,6 @@ The workflow only runs when started by hand; pushes don't start it. A build take
 - [Eden](https://github.com/eden-emulator/mirror) and its contributors, building on yuzu and Citra
 - The Lemon-Ade team, for [Lemon](https://github.com/Ghael-V/Lemon-Project); the tables above name the Lemon commit behind each patch taken from it
 - Mesa's Turnip developers
+- NPU test only: [Droid Deck](https://github.com/Droid-Deck/DroidDeck) and [lsfg-hexagon](https://github.com/daniel-h-0/lsfg-hexagon) (both GPL-3.0-or-later; the latter includes BacterIA's weights, MIT), [DXVK](https://github.com/doitsujin/dxvk)'s DXBC translator (zlib). Their licence texts are in `npu/licenses/`
 
 Eden and Lemon are licensed GPL-3.0-or-later, and so are the patches in this repository. This is a personal, unofficial build; it is not affiliated with the Eden or Lemon projects.
