@@ -1,6 +1,7 @@
 # Workflow del repository privato frana032/eden-s25.
 # Struttura del repository previsto:
-#   patches/*.patch          serie principale (0001-0015)
+#   patches/*.patch          serie principale (0001-0024)
+#   npu/                     sorgenti e programma per la NPU (patch 0022-0024)
 #   patches-prova/*.patch    esperimenti, applicati solo se richiesto
 #   .github/workflows/build.yml  (questo file)
 #
@@ -56,6 +57,7 @@ jobs:
           if [ "${{ inputs.prova }}" = "true" ]; then
             git am --3way ../s25/patches-prova/*.patch
           fi
+          ../s25/npu/fetch-sources.sh .
 
       - name: Libera spazio e installa glslangValidator
         run: |
@@ -76,6 +78,13 @@ jobs:
       - name: Compila (flavor standard, Release)
         working-directory: eden
         run: .ci/android/build.sh -t standard -b Release
+
+      - name: Copia dell'APK nella run
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: eden/artifacts/*.apk
+          retention-days: 7
 
       - name: Pubblica la release
         env:

@@ -1,0 +1,1586 @@
+From 86a4759da5541bc055be8d776ce34bf7f36e59f3 Mon Sep 17 00:00:00 2001
+From: Eden S25 <ci@localhost>
+Date: Thu, 24 Dec 2026 03:12:20 +0000
+Subject: [PATCH 24/24] LSFG: motion estimation on the NPU, as an option
+
+"Estimate motion on the NPU" in the frame generation settings, off by default, runs LSFG 3.1's motion
+estimation on the Hexagon NPU with lsfg-hexagon instead of on the GPU. The GPU still makes the flow levels and
+draws the generated frames. The NPU answers while the next game frame is drawn, so in this mode everything is
+shown one game frame later.
+
+The GPU path runs until the NPU is open and has three frames of history, and takes over again when the NPU does
+not open, is late or fails. After three failures the NPU is left alone until the option is switched off and on
+or the game is restarted. With the option off nothing changes.
+
+The exchange follows Droid Deck's lsfg_npu_host.cpp (GPL-3.0-or-later). The statistics overlay says who
+estimates the motion, and how long the NPU takes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../features/settings/model/BooleanSetting.kt |   1 +
+ .../settings/model/view/SettingsItem.kt       |  10 +-
+ .../settings/ui/SettingsFragmentPresenter.kt  |   1 +
+ .../yuzu_emu/fragments/EmulationFragment.kt   |  12 +
+ .../java/org/yuzu/yuzu_emu/utils/NpuProbe.kt  |  46 +-
+ src/android/app/src/main/jni/native_npu.cpp   |  34 ++
+ .../app/src/main/res/values-it/strings.xml    |   8 +-
+ .../app/src/main/res/values/strings.xml       |   7 +-
+ src/common/settings.h                         |   3 +
+ src/video_core/CMakeLists.txt                 |   6 +-
+ src/video_core/frame_gen/npu_state.cpp        |  39 ++
+ src/video_core/frame_gen/npu_state.h          |  47 ++
+ .../renderer_vulkan/present/frame_gen.cpp     | 191 +++++-
+ .../renderer_vulkan/present/frame_gen.h       |  37 ++
+ .../renderer_vulkan/present/lsfg_chain.cpp    |  10 +
+ .../renderer_vulkan/present/lsfg_chain.h      |   7 +
+ .../renderer_vulkan/present/lsfg_npu.cpp      | 556 ++++++++++++++++++
+ .../renderer_vulkan/present/lsfg_npu.h        |  75 +++
+ .../renderer_vulkan/renderer_vulkan.cpp       |   6 +-
+ .../renderer_vulkan/vk_master_semaphore.cpp   |  28 +
+ .../renderer_vulkan/vk_master_semaphore.h     |   4 +
+ 21 files changed, 1115 insertions(+), 13 deletions(-)
+ create mode 100644 src/video_core/frame_gen/npu_state.cpp
+ create mode 100644 src/video_core/frame_gen/npu_state.h
+ create mode 100644 src/video_core/renderer_vulkan/present/lsfg_npu.cpp
+ create mode 100644 src/video_core/renderer_vulkan/present/lsfg_npu.h
+
+diff --git a/src/android/app/src/main/java/org/yuzu/yuzu_emu/features/settings/model/BooleanSetting.kt b/src/android/app/src/main/java/org/yuzu/yuzu_emu/features/settings/model/BooleanSetting.kt
+index 2d1909a36..25653859b 100644
+--- a/src/android/app/src/main/java/org/yuzu/yuzu_emu/features/settings/model/BooleanSetting.kt
++++ b/src/android/app/src/main/java/org/yuzu/yuzu_emu/features/settings/model/BooleanSetting.kt
+@@ -38,6 +38,7 @@ enum class BooleanSetting(override val key: String) : AbstractBooleanSetting {
+     RENDERER_SAMPLE_SHADING("sample_shading"),
+     RENDERER_FRAME_GEN("frame_gen"),
+     RENDERER_FRAME_GEN_FLOW_SCALE_AUTO("frame_gen_flow_scale_auto"),
++    RENDERER_FRAME_GEN_NPU("frame_gen_npu"),
+     GPU_UNSWIZZLE_ENABLED("gpu_unswizzle_enabled"),
+     PICTURE_IN_PICTURE("picture_in_picture"),
+     USE_CUSTOM_RTC("custom_rtc_enabled"),
+diff --git a/src/android/app/src/main/java/org/yuzu/yuzu_emu/features/settings/model/view/SettingsItem.kt b/src/android/app/src/main/java/org/yuzu/yuzu_emu/features/settings/model/view/SettingsItem.kt
+index e08072194..2df46aa3c 100644
+--- a/src/android/app/src/main/java/org/yuzu/yuzu_emu/features/settings/model/view/SettingsItem.kt
++++ b/src/android/app/src/main/java/org/yuzu/yuzu_emu/features/settings/model/view/SettingsItem.kt
+@@ -123,7 +123,8 @@ abstract class SettingsItem(
+             IntSetting.RENDERER_FRAME_GEN_TARGET_RATE.key,
+             IntSetting.RENDERER_FRAME_GEN_QUEUE_TARGET.key,
+             BooleanSetting.RENDERER_FRAME_GEN_FLOW_SCALE_AUTO.key,
+-            IntSetting.RENDERER_FRAME_GEN_FLOW_SCALE.key
++            IntSetting.RENDERER_FRAME_GEN_FLOW_SCALE.key,
++            BooleanSetting.RENDERER_FRAME_GEN_NPU.key
+         )
+ 
+         const val TYPE_HEADER = 0
+@@ -691,6 +692,13 @@ abstract class SettingsItem(
+                     descriptionId = R.string.frame_gen_flow_scale_auto_description
+                 )
+             )
++            put(
++                SwitchSetting(
++                    BooleanSetting.RENDERER_FRAME_GEN_NPU,
++                    titleId = R.string.frame_gen_npu,
++                    descriptionId = R.string.frame_gen_npu_description
++                )
++            )
+             put(
+                 SliderSetting(
+                     IntSetting.RENDERER_FRAME_GEN_FLOW_SCALE,
+diff --git a/src/android/app/src/main/java/org/yuzu/yuzu_emu/features/settings/ui/SettingsFragmentPresenter.kt b/src/android/app/src/main/java/org/yuzu/yuzu_emu/features/settings/ui/SettingsFragmentPresenter.kt
+index 02e18112e..01468e589 100644
+--- a/src/android/app/src/main/java/org/yuzu/yuzu_emu/features/settings/ui/SettingsFragmentPresenter.kt
++++ b/src/android/app/src/main/java/org/yuzu/yuzu_emu/features/settings/ui/SettingsFragmentPresenter.kt
+@@ -125,6 +125,7 @@ class SettingsFragmentPresenter(
+             ) {
+                 add(IntSetting.RENDERER_FRAME_GEN_FLOW_SCALE.key)
+             }
++            add(BooleanSetting.RENDERER_FRAME_GEN_NPU.key)
+         }
+     }
+ 
+diff --git a/src/android/app/src/main/java/org/yuzu/yuzu_emu/fragments/EmulationFragment.kt b/src/android/app/src/main/java/org/yuzu/yuzu_emu/fragments/EmulationFragment.kt
+index 3bcb5eeab..9fe426094 100644
+--- a/src/android/app/src/main/java/org/yuzu/yuzu_emu/fragments/EmulationFragment.kt
++++ b/src/android/app/src/main/java/org/yuzu/yuzu_emu/fragments/EmulationFragment.kt
+@@ -69,6 +69,7 @@ import kotlinx.coroutines.withContext
+ import org.yuzu.yuzu_emu.HomeNavigationDirections
+ import org.yuzu.yuzu_emu.NativeLibrary
+ import org.yuzu.yuzu_emu.R
++import org.yuzu.yuzu_emu.YuzuApplication
+ import org.yuzu.yuzu_emu.activities.EmulationActivity
+ import org.yuzu.yuzu_emu.adapters.RuntimeCheatAdapter
+ import org.yuzu.yuzu_emu.databinding.DialogOverlayAdjustBinding
+@@ -101,6 +102,7 @@ import org.yuzu.yuzu_emu.utils.LosslessScalingHelper
+ import org.yuzu.yuzu_emu.utils.NativeConfig
+ import org.yuzu.yuzu_emu.utils.NativeFreedrenoConfig
+ import org.yuzu.yuzu_emu.utils.NativePostProcessing
++import org.yuzu.yuzu_emu.utils.NpuProbe
+ import org.yuzu.yuzu_emu.utils.ViewUtils
+ import org.yuzu.yuzu_emu.utils.ViewUtils.setVisible
+ import org.yuzu.yuzu_emu.utils.collect
+@@ -1783,6 +1785,14 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
+                         }
+                     }
+ 
++                    if (BooleanSetting.RENDERER_FRAME_GEN_NPU.getBoolean(needsGlobal = false)) {
++                        val npuStatus = NpuProbe.frameGenStatus(requireContext())
++                        if (npuStatus.isNotEmpty()) {
++                            if (sb.isNotEmpty()) sb.append(" | ")
++                            sb.append(npuStatus)
++                        }
++                    }
++
+                     val shadersBuilding = NativeLibrary.getShadersBuilding()
+ 
+                     if (BooleanSetting.SHOW_SHADERS_BUILDING.getBoolean(needsGlobal) && shadersBuilding != 0) {
+@@ -2539,6 +2549,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
+             emulationThread.join()
+             emulationThread = Thread({
+                 Log.debug("[EmulationFragment] Starting emulation thread.")
++                NpuProbe.prepare(YuzuApplication.appContext)
+                 NativeLibrary.run(gamePath, programIndex, false)
+             }, "NativeEmulation")
+             emulationThread.start()
+@@ -2606,6 +2617,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
+                     NativeLibrary.surfaceChanged(currentSurface)
+                     emulationThread = Thread({
+                         Log.debug("[EmulationFragment] Starting emulation thread.")
++                        NpuProbe.prepare(YuzuApplication.appContext)
+                         NativeLibrary.run(gamePath, programIndex, true)
+                     }, "NativeEmulation")
+                     emulationThread.start()
+diff --git a/src/android/app/src/main/java/org/yuzu/yuzu_emu/utils/NpuProbe.kt b/src/android/app/src/main/java/org/yuzu/yuzu_emu/utils/NpuProbe.kt
+index 6a565d7ad..12bc71046 100644
+--- a/src/android/app/src/main/java/org/yuzu/yuzu_emu/utils/NpuProbe.kt
++++ b/src/android/app/src/main/java/org/yuzu/yuzu_emu/utils/NpuProbe.kt
+@@ -28,6 +28,12 @@ object NpuProbe {
+     private const val DSP_LIBRARY = "libthorflow_skel.so"
+     private const val DSP_ASSET = "lsfg-npu/$DSP_LIBRARY"
+ 
++    // VideoCore::FrameGen::NpuState
++    private const val FRAME_GEN_OPENING = 1
++    private const val FRAME_GEN_RUNNING = 2
++    private const val FRAME_GEN_FAILED = 3
++    private const val MAX_REASON_LENGTH = 60
++
+     private val FLOW_SIZES = listOf(1280 to 720, 1920 to 1080)
+     private val FRAME_TIME = Regex("whole frame in one call, mean ([0-9.]+) ms")
+ 
+@@ -36,11 +42,43 @@ object NpuProbe {
+     private val _statusText = MutableStateFlow("")
+     val statusText: StateFlow<String> = _statusText.asStateFlow()
+ 
++    private fun dspDir(context: Context) = File(context.filesDir, "lsfg-npu/dsp")
++
++    private fun paramsDir(context: Context) = File(context.filesDir, "lsfg-npu/params")
++
++    /** Puts what the games' frame generation needs in place. Call it before a game starts. */
++    @Synchronized
++    fun prepare(context: Context) {
++        val dspDir = dspDir(context)
++        val paramsDir = paramsDir(context)
++        try {
++            installLibrary(context, dspDir)
++            paramsDir.mkdirs()
++            nativeSetDirectories(dspDir.path, paramsDir.path)
++        } catch (e: IOException) {
++            Log.error("[NpuProbe] The NPU's program could not be installed: $e")
++        }
++    }
++
++    /** Who estimates the motion of the running game's generated frames. Empty when nobody does. */
++    fun frameGenStatus(context: Context): String {
++        val report = nativeFrameGenReport()
++        return when (report[0].toInt()) {
++            FRAME_GEN_OPENING -> context.getString(R.string.frame_gen_npu_opening)
++            FRAME_GEN_RUNNING -> context.getString(R.string.frame_gen_npu_running, report[1])
++            FRAME_GEN_FAILED -> context.getString(
++                R.string.frame_gen_npu_failed,
++                report[2].take(MAX_REASON_LENGTH)
++            )
++            else -> ""
++        }
++    }
++
+     /** Takes from a tenth of a second to a few seconds: never on the main thread. */
+     @Synchronized
+     fun run(context: Context, dllInstalled: Boolean): Result {
+-        val dspDir = File(context.filesDir, "lsfg-npu/dsp")
+-        val paramsDir = File(context.filesDir, "lsfg-npu/params")
++        val dspDir = dspDir(context)
++        val paramsDir = paramsDir(context)
+         val answer = arrayOfNulls<String>(2)
+ 
+         val state = try {
+@@ -122,6 +160,10 @@ object NpuProbe {
+         return "${Build.MODEL}$soc, Android ${Build.VERSION.RELEASE}"
+     }
+ 
++    private external fun nativeSetDirectories(dspDir: String, paramsDir: String)
++
++    private external fun nativeFrameGenReport(): Array<String>
++
+     private external fun nativeProbe(dspDir: String, answer: Array<String?>): Int
+ 
+     private external fun nativeMeasure(
+diff --git a/src/android/app/src/main/jni/native_npu.cpp b/src/android/app/src/main/jni/native_npu.cpp
+index aa6b979d0..5c310fea1 100644
+--- a/src/android/app/src/main/jni/native_npu.cpp
++++ b/src/android/app/src/main/jni/native_npu.cpp
+@@ -5,11 +5,13 @@
+ // These calls can take seconds: never on the UI thread.
+ 
+ #include <array>
++#include <format>
+ #include <string>
+ 
+ #include <jni.h>
+ 
+ #include "common/android/android_common.h"
++#include "common/android/id_cache.h"
+ 
+ #ifdef HAS_LSFG
+ // (its headers do not all declare their C linkage)
+@@ -19,10 +21,42 @@ extern "C" {
+ 
+ #include "common/fs/path_util.h"
+ #include "video_core/frame_gen/lossless_dll.h"
++#include "video_core/frame_gen/npu_state.h"
+ #endif
+ 
+ extern "C" {
+ 
++// The folders of the program that runs on the NPU and of the parameters made for it.
++JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_utils_NpuProbe_nativeSetDirectories(
++    JNIEnv* env, jobject obj, jstring jdsp_dir, jstring jparams_dir) {
++#ifdef HAS_LSFG
++    VideoCore::FrameGen::SetNpuDirectories({
++        .library = Common::Android::GetJString(env, jdsp_dir),
++        .parameters = Common::Android::GetJString(env, jparams_dir),
++    });
++#endif
++}
++
++// What the running game's frame generation does with the NPU: the state, the milliseconds, the reason.
++JNIEXPORT jobjectArray JNICALL
++Java_org_yuzu_yuzu_1emu_utils_NpuProbe_nativeFrameGenReport(JNIEnv* env, jobject obj) {
++    std::array<std::string, 3> fields{"0", "", ""};
++#ifdef HAS_LSFG
++    const auto report = VideoCore::FrameGen::GetNpuReport();
++    fields = {std::to_string(static_cast<u32>(report.state)),
++              report.milliseconds > 0.0f ? std::format("{:.1f}", report.milliseconds) : "",
++              report.reason};
++#endif
++    const jobjectArray result = env->NewObjectArray(
++        static_cast<jsize>(fields.size()), Common::Android::GetStringClass(),
++        Common::Android::ToJString(env, std::string_view{}));
++    for (jsize i = 0; i < static_cast<jsize>(fields.size()); ++i) {
++        env->SetObjectArrayElement(result, i,
++                                   Common::Android::ToJString(env, std::string_view{fields[i]}));
++    }
++    return result;
++}
++
+ // Opens and closes an NPU session. Fills out with the reason and the failing step's code, and returns the
+ // lsfg_npu_local_state (0: the NPU can be used).
+ JNIEXPORT jint JNICALL Java_org_yuzu_yuzu_1emu_utils_NpuProbe_nativeProbe(JNIEnv* env, jobject obj,
+diff --git a/src/android/app/src/main/res/values-it/strings.xml b/src/android/app/src/main/res/values-it/strings.xml
+index 218596061..0857d1e31 100644
+--- a/src/android/app/src/main/res/values-it/strings.xml
++++ b/src/android/app/src/main/res/values-it/strings.xml
+@@ -865,13 +865,19 @@
+     <string name="licenses">Licenze</string>
+     <string name="license_fidelityfx_fsr_description">Upscaling di alta qualità da parte di AMD</string>
+ 
++    <string name="frame_gen_npu">Calcola il movimento sulla NPU</string>
++    <string name="frame_gen_npu_description">Sperimentale. Sposta il calcolo del movimento dalla GPU alla NPU degli Snapdragon e lascia più GPU al gioco. I frame si vedono con un frame di gioco di ritardo in più. Se la NPU non si apre o dà errori, torna a lavorare la GPU. Prima provala in Impostazioni › Lossless Scaling.</string>
++    <string name="frame_gen_npu_opening">FG: apro la NPU</string>
++    <string name="frame_gen_npu_running">FG: NPU %1$s ms</string>
++    <string name="frame_gen_npu_failed">FG: GPU (NPU: %1$s)</string>
++
+     <!-- NPU test -->
+     <string name="npu_test">Prova la NPU</string>
+     <string name="npu_test_description">Controlla se Eden può usare la NPU di questo telefono per la generazione dei frame. Funziona senza Lossless.dll; se c\'è, misura anche la velocità.</string>
+     <string name="npu_test_running">Prova della NPU in corso…</string>
+     <string name="npu_test_locked_description">Non si può provare la NPU mentre un gioco è aperto.</string>
+     <string name="npu_result_ok">NPU: utilizzabile</string>
+-    <string name="npu_result_ok_description">Eden riesce ad aprire la NPU di questo telefono. Si può provare a spostarci il calcolo del movimento della generazione dei frame.</string>
++    <string name="npu_result_ok_description">Eden riesce ad aprire la NPU di questo telefono. Per usarla, tieni premuto un gioco, apri Frame generation e attiva «Calcola il movimento sulla NPU».</string>
+     <string name="npu_result_no_library">NPU: libreria bloccata</string>
+     <string name="npu_result_no_library_description">Questo telefono non lascia caricare a Eden la libreria NPU di Qualcomm. La generazione dei frame resta sulla GPU.</string>
+     <string name="npu_result_refused">NPU: sessione rifiutata</string>
+diff --git a/src/android/app/src/main/res/values/strings.xml b/src/android/app/src/main/res/values/strings.xml
+index 8f2710a3d..598bba82a 100644
+--- a/src/android/app/src/main/res/values/strings.xml
++++ b/src/android/app/src/main/res/values/strings.xml
+@@ -398,6 +398,11 @@
+     <string name="frame_gen_flow_scale_auto_description">Estimate motion at the resolution the game actually renders instead of the upscaled output. Costs nothing in accuracy, since upscaling adds no motion detail.</string>
+     <string name="frame_gen_flow_scale">Motion estimation resolution</string>
+     <string name="frame_gen_flow_scale_description">Resolution of the optical flow pass, as a fraction of the output. Lowering it is the cheapest way to reclaim performance.</string>
++    <string name="frame_gen_npu">Estimate motion on the NPU</string>
++    <string name="frame_gen_npu_description">Experimental. Moves the motion estimation from the GPU to a Snapdragon\'s NPU, which leaves more of the GPU to the game. Frames are shown one game frame later. If the NPU does not open or fails, the GPU takes over. Test it first in Settings › Lossless Scaling.</string>
++    <string name="frame_gen_npu_opening">FG: opening the NPU</string>
++    <string name="frame_gen_npu_running">FG: NPU %1$s ms</string>
++    <string name="frame_gen_npu_failed">FG: GPU (NPU: %1$s)</string>
+     <string name="frame_gen_unsupported">Frame generation unavailable</string>
+     <string name="frame_gen_unsupported_description">This GPU driver lacks the Vulkan memory model or half precision (float16) support that the Lossless Scaling shaders require.</string>
+     <string name="lossless_scaling_setup_description">Optional. Provide your own Lossless.dll to enable frame generation later</string>
+@@ -1948,7 +1953,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+     <string name="npu_test_running">Testing the NPU…</string>
+     <string name="npu_test_locked_description">The NPU cannot be tested while a game is running.</string>
+     <string name="npu_result_ok">NPU: usable</string>
+-    <string name="npu_result_ok_description">Eden can open the NPU on this phone. Moving the frame generation\'s motion estimation to it can be tried.</string>
++    <string name="npu_result_ok_description">Eden can open the NPU on this phone. To use it, press and hold a game, open Frame generation and turn on “Estimate motion on the NPU”.</string>
+     <string name="npu_result_no_library">NPU: library blocked</string>
+     <string name="npu_result_no_library_description">This phone does not let Eden load Qualcomm\'s NPU library. Frame generation stays on the GPU.</string>
+     <string name="npu_result_refused">NPU: session refused</string>
+diff --git a/src/common/settings.h b/src/common/settings.h
+index 422de1109..5785e8189 100644
+--- a/src/common/settings.h
++++ b/src/common/settings.h
+@@ -536,6 +536,9 @@ struct Values {
+                                                         false,
+                                                         &frame_gen};
+ 
++    SwitchableSetting<bool> frame_gen_npu{linkage, false, "frame_gen_npu", Category::Renderer,
++                                          Specialization::Default, true, true, &frame_gen};
++
+     SwitchableSetting<bool> frame_gen_dump_flow{linkage, false, "frame_gen_dump_flow",
+                                                 Category::Renderer};
+ 
+diff --git a/src/video_core/CMakeLists.txt b/src/video_core/CMakeLists.txt
+index e3cb2df91..f6b6b1031 100644
+--- a/src/video_core/CMakeLists.txt
++++ b/src/video_core/CMakeLists.txt
+@@ -279,6 +279,8 @@ if (ENABLE_LSFG)
+         frame_gen/lossless_dll.h
+         frame_gen/lsfg_translate.cpp
+         frame_gen/lsfg_translate.h
++        frame_gen/npu_state.cpp
++        frame_gen/npu_state.h
+         renderer_vulkan/present/frame_gen.cpp
+         renderer_vulkan/present/frame_gen.h
+         renderer_vulkan/present/frame_gen_pacer.cpp
+@@ -299,10 +301,12 @@ if (ENABLE_LSFG)
+         renderer_vulkan/present/lsfg_generate.h
+         renderer_vulkan/present/lsfg_mipmaps.cpp
+         renderer_vulkan/present/lsfg_mipmaps.h
++        renderer_vulkan/present/lsfg_npu.cpp
++        renderer_vulkan/present/lsfg_npu.h
+         renderer_vulkan/present/lsfg_shaders.cpp
+         renderer_vulkan/present/lsfg_shaders.h
+     )
+-    target_link_libraries(video_core PRIVATE lsfg_dxbc)
++    target_link_libraries(video_core PRIVATE lsfg_dxbc lsfg_npu)
+     target_compile_definitions(video_core PUBLIC HAS_LSFG)
+ endif()
+ 
+diff --git a/src/video_core/frame_gen/npu_state.cpp b/src/video_core/frame_gen/npu_state.cpp
+new file mode 100644
+index 000000000..9265b453a
+--- /dev/null
++++ b/src/video_core/frame_gen/npu_state.cpp
+@@ -0,0 +1,39 @@
++// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#include <mutex>
++#include <utility>
++
++#include "video_core/frame_gen/npu_state.h"
++
++namespace VideoCore::FrameGen {
++
++namespace {
++
++std::mutex state_mutex;
++NpuDirectories current_directories;
++NpuReport current_report;
++
++} // Anonymous namespace
++
++void SetNpuDirectories(NpuDirectories directories) {
++    std::scoped_lock lock{state_mutex};
++    current_directories = std::move(directories);
++}
++
++NpuDirectories GetNpuDirectories() {
++    std::scoped_lock lock{state_mutex};
++    return current_directories;
++}
++
++void SetNpuReport(NpuReport report) {
++    std::scoped_lock lock{state_mutex};
++    current_report = std::move(report);
++}
++
++NpuReport GetNpuReport() {
++    std::scoped_lock lock{state_mutex};
++    return current_report;
++}
++
++} // namespace VideoCore::FrameGen
+diff --git a/src/video_core/frame_gen/npu_state.h b/src/video_core/frame_gen/npu_state.h
+new file mode 100644
+index 000000000..72a61e719
+--- /dev/null
++++ b/src/video_core/frame_gen/npu_state.h
+@@ -0,0 +1,47 @@
++// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#pragma once
++
++#include <string>
++
++#include "common/common_types.h"
++
++namespace VideoCore::FrameGen {
++
++struct NpuDirectories {
++    /// Holds libthorflow_skel.so, the program that runs on the NPU.
++    std::string library;
++    /// Private to the app: the parameters made from the user's Lossless.dll.
++    std::string parameters;
++};
++
++enum class NpuState : u32 {
++    /// Not asked for, or frame generation is not running.
++    Off,
++    /// The NPU is being opened. The GPU does the work meanwhile.
++    Opening,
++    /// The NPU estimates the motion.
++    Running,
++    /// Given up until the option is switched off and on or the game is restarted. The GPU does the work.
++    Failed,
++};
++
++struct NpuReport {
++    NpuState state{NpuState::Off};
++    /// Mean time of the NPU for a game frame.
++    f32 milliseconds{};
++    /// Why it failed.
++    std::string reason;
++};
++
++/// Set by the frontend before a game starts. Without them the NPU is not used.
++void SetNpuDirectories(NpuDirectories directories);
++
++[[nodiscard]] NpuDirectories GetNpuDirectories();
++
++void SetNpuReport(NpuReport report);
++
++[[nodiscard]] NpuReport GetNpuReport();
++
++} // namespace VideoCore::FrameGen
+diff --git a/src/video_core/renderer_vulkan/present/frame_gen.cpp b/src/video_core/renderer_vulkan/present/frame_gen.cpp
+index e6d857323..3acb032bd 100644
+--- a/src/video_core/renderer_vulkan/present/frame_gen.cpp
++++ b/src/video_core/renderer_vulkan/present/frame_gen.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include <algorithm>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ #include "common/fs/file.h"
+@@ -22,6 +23,8 @@ namespace {
+ constexpr size_t COLOR_CHANNELS = 4;
+ constexpr u64 LSFG_REQUIRED_FRAMES = 2;
+ constexpr u32 LSFG_RECURRENCE_FRAMES = 2;
++constexpr u32 NPU_MAX_COLD_FRAMES = 2;
++constexpr f64 NPU_STALE_MS = 250.0;
+ 
+ [[nodiscard]] f32 ManualFlowScale() {
+     return static_cast<f32>(Settings::values.frame_gen_flow_scale.GetValue()) / 100.0f;
+@@ -187,6 +190,39 @@ void CopyPresentedFrame(vk::CommandBuffer cmdbuf, VkImage source, LsfgImage& des
+     destination.SetLayout(VK_IMAGE_LAYOUT_GENERAL);
+ }
+ 
++void CopyHeldFrame(vk::CommandBuffer cmdbuf, LsfgImage& source, VkImage destination,
++                   VkExtent2D extent) {
++    const std::array before{
++        MakeTransitionBarrier(source.Handle(), VK_ACCESS_SHADER_READ_BIT,
++                              VK_ACCESS_TRANSFER_READ_BIT, source.Layout(),
++                              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
++        MakeTransitionBarrier(destination, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++                              VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
++                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
++    };
++    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
++                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
++                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, {}, {}, before);
++
++    cmdbuf.CopyImage(source.Handle(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination,
++                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, MakeCopyRegion(extent));
++
++    const std::array after{
++        MakeTransitionBarrier(source.Handle(), VK_ACCESS_TRANSFER_READ_BIT,
++                              VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                              VK_IMAGE_LAYOUT_GENERAL),
++        MakeTransitionBarrier(destination, VK_ACCESS_TRANSFER_WRITE_BIT,
++                              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT,
++                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
++    };
++    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
++                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
++                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
++                           0, {}, {}, after);
++
++    source.SetLayout(VK_IMAGE_LAYOUT_GENERAL);
++}
++
+ } // Anonymous namespace
+ 
+ FrameGen::FrameGen(MemoryAllocator& memory_allocator_, Scheduler& scheduler_)
+@@ -197,6 +233,9 @@ FrameGen::~FrameGen() = default;
+ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
+                        VkExtent2D guest_extent) {
+     generated = false;
++    npu_path.active = false;
++    npu_path.posting = false;
++    npu_path.releasing_held = false;
+ 
+     if (!shaders) {
+         shaders.emplace(device);
+@@ -205,8 +244,10 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
+     if (unavailable || !Settings::values.frame_gen.GetValue()) {
+         if (chain) {
+             scheduler.Finish();
++            DetachNpu();
+             chain.reset();
+         }
++        npu_path.npu.reset();
+         warm_streak = 0;
+         return;
+     }
+@@ -218,6 +259,8 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
+ 
+     if (!frame->storage_view) {
+         warm_streak = 0;
++        npu_path.delayed = false;
++        npu_path.posted = false;
+         return;
+     }
+ 
+@@ -239,16 +282,23 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
+     warm_streak = warm ? warm_streak + 1 : 0;
+     generated = warm && warm_streak >= LSFG_RECURRENCE_FRAMES && plan.generations > 0;
+ 
++    if (ProcessNpu(count, warm)) {
++        return;
++    }
++
+     scheduler.RequestOutsideRenderPassOperationContext();
+-    scheduler.Record([this, source = *frame->image, extent, count,
+-                      dispatch = warm](vk::CommandBuffer cmdbuf) {
++    scheduler.Record([this, source = *frame->image, extent, count, dispatch = warm,
++                      readback = npu_path.posting](vk::CommandBuffer cmdbuf) {
+         CopyPresentedFrame(cmdbuf, source, chain->Input(count), extent);
+         if (dispatch) {
+             chain->DispatchShared(cmdbuf, count);
+         }
++        if (readback) {
++            npu_path.npu->RecordReadback(cmdbuf);
++        }
+     });
+ 
+-    const bool dump_requested = generated && Settings::values.frame_gen_dump_flow.GetValue();
++    const bool dump_requested = generated && !npu_path.releasing_held && Settings::values.frame_gen_dump_flow.GetValue();
+     if (!dump_requested) {
+         dumped = false;
+     } else if (!dumped) {
+@@ -257,7 +307,111 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
+     }
+ }
+ 
++bool FrameGen::ProcessNpu(u64 count, bool warm) {
++    const bool wanted = Settings::values.frame_gen_npu.GetValue();
++    if (!wanted && !npu_path.npu) {
++        return false;
++    }
++
++    if (!npu_path.npu) {
++        npu_path.npu.emplace(memory_allocator, scheduler);
++        npu_path.npu->Attach(*chain);
++    }
++    LsfgNpu& npu = *npu_path.npu;
++
++    LsfgNpu::Answer answer{};
++    if (npu.IsBusy()) {
++        answer = npu.Join();
++    }
++    npu_path.follows = std::exchange(npu_path.posted, false) && answer.ok;
++    const bool stale = npu.MillisecondsSincePost() > NPU_STALE_MS;
++    // The rule for frames made on the GPU holds for the NPU too
++    const bool asked = generated;
++
++    if (npu_path.delayed) {
++        npu_path.cold_frames = warm ? 0 : npu_path.cold_frames + 1;
++        const bool held_shown = std::exchange(npu_path.held_shown, false);
++
++        if (wanted && answer.ok && !stale && npu_path.cold_frames <= NPU_MAX_COLD_FRAMES &&
++            npu.Ready() && plan.generations <= npu.GenerationCap()) {
++            generated = !held_shown && npu_path.generations_asked && answer.sets > 0 &&
++                        answer.sets <= plan_capacity;
++            last_generations = answer.sets;
++            npu_path.generations_asked = asked;
++            npu_path.active = true;
++            npu_path.posting = true;
++            return true;
++        }
++
++        // Back to the GPU. The held frame is shown first, unless what is on the screen is long past it.
++        npu_path.delayed = false;
++        warm_streak = warm ? 1 : 0;
++        generated = !held_shown && !stale && plan_capacity > 0;
++        last_generations = 1;
++        npu_path.releasing_held = generated;
++    }
++
++    if (!wanted) {
++        // The buffers go once the GPU is done with them
++        const bool releasing_held = npu_path.releasing_held;
++        scheduler.Finish();
++        DetachNpu();
++        npu_path.npu.reset();
++        npu_path.releasing_held = releasing_held;
++        return false;
++    }
++
++    // The NPU follows the GPU for a few frames, until its history is long enough to take over
++    if (warm && npu.Ready() && plan.generations <= npu.GenerationCap()) {
++        npu_path.posting = true;
++        npu_path.generations_asked = asked;
++        if (npu_path.follows && answer.sets > 0 && !npu_path.releasing_held) {
++            npu_path.delayed = true;
++            npu_path.held_shown = true;
++            npu_path.cold_frames = 0;
++        }
++    }
++    return false;
++}
++
++void FrameGen::DetachNpu() {
++    if (npu_path.npu) {
++        npu_path.npu->Detach();
++    }
++    npu_path.delayed = false;
++    npu_path.posted = false;
++    npu_path.posting = false;
++    npu_path.active = false;
++    npu_path.releasing_held = false;
++}
++
++void FrameGen::Finalize(Frame* frame) {
++    if (!npu_path.active) {
++        return;
++    }
++
++    const VkExtent2D extent{.width = frame->width, .height = frame->height};
++    scheduler.RequestOutsideRenderPassOperationContext();
++    scheduler.Record(
++        [this, image = *frame->image, extent, count = last_count](vk::CommandBuffer cmdbuf) {
++            CopyPresentedFrame(cmdbuf, image, chain->Input(count), extent);
++            chain->DispatchMipmaps(cmdbuf, count);
++            npu_path.npu->RecordReadback(cmdbuf);
++            CopyHeldFrame(cmdbuf, chain->Input(count - 1), image, extent);
++        });
++}
++
++void FrameGen::OnSubmitted(u64 tick) {
++    if (!npu_path.posting) {
++        return;
++    }
++    npu_path.posting = false;
++    npu_path.posted = true;
++    npu_path.npu->Post(tick, std::max<size_t>(plan.generations, 1), npu_path.follows);
++}
++
+ size_t FrameGen::WantedGenerations(size_t capacity) {
++    plan_capacity = capacity;
+     if (unavailable) {
+         plan = {};
+         return 0;
+@@ -271,11 +425,34 @@ size_t FrameGen::GeneratedFrameCount() const {
+ }
+ 
+ void FrameGen::GenerateInto(const Device& device, Frame* destination, size_t generation) {
+-    chain->SetTarget(device, last_generations, generation, destination->index,
+-                     *destination->storage_view);
++    if (!npu_path.releasing_held) {
++        chain->SetTarget(device, last_generations, generation, destination->index,
++                         *destination->storage_view);
++    }
+ 
+     const VkExtent2D extent{.width = destination->width, .height = destination->height};
+ 
++    if (npu_path.releasing_held) {
++        scheduler.RequestOutsideRenderPassOperationContext();
++        scheduler.Record([this, count = last_count - 1, image = *destination->image,
++                          extent](vk::CommandBuffer cmdbuf) {
++            CopyHeldFrame(cmdbuf, chain->Input(count), image, extent);
++        });
++        return;
++    }
++
++    if (npu_path.active) {
++        scheduler.RequestOutsideRenderPassOperationContext();
++        scheduler.Record([this, count = last_count - 1, generation_count = last_generations,
++                          generation, target = destination->index, image = *destination->image,
++                          extent](vk::CommandBuffer cmdbuf) {
++            npu_path.npu->RecordMotion(cmdbuf, generation);
++            chain->DispatchGenerate(cmdbuf, count, generation_count, generation, target, image,
++                                    extent);
++        });
++        return;
++    }
++
+     scheduler.RequestOutsideRenderPassOperationContext();
+     scheduler.Record([this, count = last_count, generation_count = last_generations, generation,
+                       target = destination->index, image = *destination->image,
+@@ -287,11 +464,15 @@ void FrameGen::GenerateInto(const Device& device, Frame* destination, size_t gen
+ 
+ void FrameGen::Rebuild(const Device& device, VkExtent2D extent, VkFormat format, f32 flow_scale) {
+     scheduler.Finish();
++    DetachNpu();
+     chain.reset();
+ 
+     built_flow_scale = flow_scale;
+ 
+     chain.emplace(device, memory_allocator, *shaders, extent, format, built_flow_scale);
++    if (npu_path.npu) {
++        npu_path.npu->Attach(*chain);
++    }
+     built_extent = extent;
+     built_format = format;
+     frame_count = 0;
+diff --git a/src/video_core/renderer_vulkan/present/frame_gen.h b/src/video_core/renderer_vulkan/present/frame_gen.h
+index 19c6d0428..66fc83848 100644
+--- a/src/video_core/renderer_vulkan/present/frame_gen.h
++++ b/src/video_core/renderer_vulkan/present/frame_gen.h
+@@ -8,6 +8,7 @@
+ #include "common/common_types.h"
+ #include "video_core/renderer_vulkan/present/frame_gen_pacer.h"
+ #include "video_core/renderer_vulkan/present/lsfg_chain.h"
++#include "video_core/renderer_vulkan/present/lsfg_npu.h"
+ #include "video_core/renderer_vulkan/present/lsfg_shaders.h"
+ #include "video_core/vulkan_common/vulkan_memory_allocator.h"
+ 
+@@ -30,10 +31,44 @@ public:
+ 
+     void GenerateInto(const Device& device, Frame* destination, size_t generation);
+ 
++    /// Called after the generated frames, before the frame given to Process is submitted.
++    void Finalize(Frame* frame);
++
++    /// Called with the tick of the submission that holds the frame given to Process.
++    void OnSubmitted(u64 tick);
++
+ private:
++    /// Joins the answer about the last game frame and decides how this one is made.
++    /// Returns true when the NPU path takes the frame.
++    bool ProcessNpu(u64 count, bool warm);
++    void DetachNpu();
++
+     void Rebuild(const Device& device, VkExtent2D extent, VkFormat format, f32 flow_scale);
+     void DumpDebugImages(u64 count);
+ 
++    /// Frame generation with the motion estimated on the NPU. Its answer comes while the next game frame is
++    /// drawn, so frames are then shown one game frame later: the frame before is held back in the chain.
++    struct NpuPath {
++        std::optional<LsfgNpu> npu;
++        /// Shown one game frame late.
++        bool delayed{};
++        /// The held frame was already shown, on the way into this path.
++        bool held_shown{};
++        /// The posted frame wants generated frames.
++        bool generations_asked{};
++        /// The last frame was posted.
++        bool posted{};
++        /// It was answered too, so the NPU's history goes on with the current frame.
++        bool follows{};
++        /// The current frame is made by this path.
++        bool active{};
++        /// The current frame is to be posted once it is submitted.
++        bool posting{};
++        /// The only generated frame is the held one, on the way out of this path.
++        bool releasing_held{};
++        u32 cold_frames{};
++    };
++
+     MemoryAllocator& memory_allocator;
+     Scheduler& scheduler;
+ 
+@@ -41,6 +76,8 @@ private:
+     std::optional<LsfgChain> chain;
+     FrameGenPacer pacer;
+     FrameGenPlan plan{};
++    size_t plan_capacity{};
++    NpuPath npu_path{};
+     VkExtent2D peak_guest_extent{};
+     VkExtent2D built_extent{};
+     VkFormat built_format{VK_FORMAT_UNDEFINED};
+diff --git a/src/video_core/renderer_vulkan/present/lsfg_chain.cpp b/src/video_core/renderer_vulkan/present/lsfg_chain.cpp
+index 972b13a1c..8ee97491d 100644
+--- a/src/video_core/renderer_vulkan/present/lsfg_chain.cpp
++++ b/src/video_core/renderer_vulkan/present/lsfg_chain.cpp
+@@ -87,6 +87,16 @@ void LsfgChain::DispatchShared(vk::CommandBuffer cmdbuf, u64 frame_count) {
+     beta.Dispatch(cmdbuf, frame_count);
+ }
+ 
++void LsfgChain::DispatchMipmaps(vk::CommandBuffer cmdbuf, u64 frame_count) {
++    mipmaps.Dispatch(cmdbuf, frame_count);
++}
++
++void LsfgChain::DispatchGenerate(vk::CommandBuffer cmdbuf, u64 frame_count, size_t generation_count,
++                                 size_t generation, u32 target, VkImage image, VkExtent2D extent) {
++    generate.Dispatch(cmdbuf, frame_count, LsfgGenerationSlot(generation_count, generation), target,
++                      image, extent);
++}
++
+ void LsfgChain::DispatchGeneration(vk::CommandBuffer cmdbuf, u64 frame_count,
+                                    size_t generation_count, size_t generation, u32 target,
+                                    VkImage image, VkExtent2D extent) {
+diff --git a/src/video_core/renderer_vulkan/present/lsfg_chain.h b/src/video_core/renderer_vulkan/present/lsfg_chain.h
+index c8879f74a..cdf29a874 100644
+--- a/src/video_core/renderer_vulkan/present/lsfg_chain.h
++++ b/src/video_core/renderer_vulkan/present/lsfg_chain.h
+@@ -37,6 +37,13 @@ public:
+     void DispatchGeneration(vk::CommandBuffer cmdbuf, u64 frame_count, size_t generation_count,
+                             size_t generation, u32 target, VkImage image, VkExtent2D extent);
+ 
++    /// Makes only the flow levels of a frame, for a motion estimation outside of the chain.
++    void DispatchMipmaps(vk::CommandBuffer cmdbuf, u64 frame_count);
++
++    /// Generates from the motion already in the last gamma and delta outputs.
++    void DispatchGenerate(vk::CommandBuffer cmdbuf, u64 frame_count, size_t generation_count,
++                          size_t generation, u32 target, VkImage image, VkExtent2D extent);
++
+     void SetTarget(const Device& device, size_t generation_count, size_t generation, u32 target,
+                    VkImageView view) {
+         generate.SetTarget(device, LsfgGenerationSlot(generation_count, generation), target, view);
+diff --git a/src/video_core/renderer_vulkan/present/lsfg_npu.cpp b/src/video_core/renderer_vulkan/present/lsfg_npu.cpp
+new file mode 100644
+index 000000000..d8c4df9b1
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/present/lsfg_npu.cpp
+@@ -0,0 +1,556 @@
++// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++// The exchange with the NPU follows Droid Deck's lsfg_npu_host.cpp (GPL-3.0-or-later), which in turn drives
++// lsfg-hexagon (GPL-3.0-or-later).
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <mutex>
++#include <string>
++#include <string_view>
++#include <utility>
++
++// (these headers do not all declare their C linkage)
++extern "C" {
++#include <lsfg_npu_local.h>
++#include <lsfg_npu_pipe.h>
++}
++
++#include "common/alignment.h"
++#include "common/fs/path_util.h"
++#include "common/logging.h"
++#include "video_core/frame_gen/lossless_dll.h"
++#include "video_core/frame_gen/npu_state.h"
++#include "video_core/renderer_vulkan/present/lsfg_chain.h"
++#include "video_core/renderer_vulkan/present/lsfg_npu.h"
++#include "video_core/renderer_vulkan/present/util.h"
++#include "video_core/renderer_vulkan/vk_scheduler.h"
++
++namespace Vulkan {
++
++namespace {
++
++using Clock = std::chrono::steady_clock;
++using VideoCore::FrameGen::NpuState;
++
++static_assert(LSFG_MIP_LEVELS == LSFG_NPU_LEVELS);
++static_assert(LSFG_MAX_GENERATIONS == LSFG_NPU_GENS);
++
++/// How long the worker waits for the GPU to write a frame's flow levels.
++constexpr int INPUT_TIMEOUT_MS = 250;
++/// How long the NPU may take for a frame.
++constexpr int ANSWER_TIMEOUT_MS = 150;
++constexpr u32 MAX_FAILURES = 3;
++/// Good answers after which earlier failures are forgotten.
++constexpr u32 FORGIVING_ANSWERS = 1800;
++constexpr u32 REPORT_ANSWERS = 60;
++/// Frames answered without motion before the NPU is given up. It needs three.
++constexpr u32 MAX_EMPTY_ANSWERS = 30;
++constexpr VkDeviceSize EXCHANGE_ALIGNMENT = 64;
++constexpr VkDeviceSize MOTION_TEXEL_SIZE = 8;
++constexpr u32 TICK_BITS = 48;
++
++/// What the worker thread needs. The pipe and its thread live as long as the process, a renderer does not.
++struct Shared {
++    lsfg_npu_pipe* pipe{};
++    lsfg_npu_local_config config{};
++    std::string dsp_dir;
++    std::string params_dir;
++    std::string dll_path;
++
++    std::atomic<Scheduler*> scheduler{};
++    std::atomic<const vk::Buffer*> inputs{};
++    /// Ticks of an earlier renderer say nothing about the current one.
++    std::atomic<u64> epoch{};
++    std::atomic_bool inputs_late{};
++
++    std::mutex log_mutex;
++    std::string last_line;
++};
++
++// Never destroyed: detached threads of the engine may still log while the process ends.
++Shared& GetShared() {
++    static Shared* const shared = new Shared;
++    return *shared;
++}
++
++/// The engine's last word, or fallback when it said nothing since the last call.
++std::string TakeReason(std::string_view fallback) {
++    Shared& shared = GetShared();
++    std::scoped_lock lock{shared.log_mutex};
++    const std::string line = std::exchange(shared.last_line, {});
++    return line.empty() ? std::string{fallback} : line;
++}
++
++void OnPipeLog(void*, const char* line) {
++    LOG_INFO(Render_Vulkan, "{}", line);
++}
++
++/// The engine's own lines say why a step failed. The last one is kept for the user.
++void OnEngineLog(void*, const char* line) {
++    LOG_INFO(Render_Vulkan, "NPU: {}", line);
++    if (std::string_view{line}.starts_with("client ")) {
++        // The connection's own bookkeeping
++        return;
++    }
++    Shared& shared = GetShared();
++    std::scoped_lock lock{shared.log_mutex};
++    shared.last_line = line;
++}
++
++bool WaitToken(uint64_t token, int timeout_ms) {
++    Shared& shared = GetShared();
++    if ((token >> TICK_BITS) != shared.epoch.load()) {
++        return true;
++    }
++    Scheduler* const scheduler = shared.scheduler.load();
++    if (!scheduler) {
++        return false;
++    }
++    const u64 tick = token & ((u64{1} << TICK_BITS) - 1);
++    return scheduler->GetMasterSemaphore().WaitFor(tick, std::chrono::milliseconds(timeout_ms));
++}
++
++int OnWaitInputs(void*, uint64_t token, int timeout_ms) {
++    if (!WaitToken(token, timeout_ms)) {
++        if (timeout_ms > 0) {
++            GetShared().inputs_late = true;
++        }
++        return 0;
++    }
++    if (const vk::Buffer* const inputs = GetShared().inputs.load()) {
++        inputs->Invalidate();
++    }
++    return 1;
++}
++
++int OnWaitMotion(void*, uint64_t token, int timeout_ms) {
++    return WaitToken(token, timeout_ms) ? 1 : 0;
++}
++
++lsfg_npu_pipe* GetPipe() {
++    Shared& shared = GetShared();
++    if (!shared.pipe) {
++        lsfg_npu_host host{};
++        host.log = OnPipeLog;
++        host.wait_inputs = OnWaitInputs;
++        host.wait_motion = OnWaitMotion;
++        shared.pipe = lsfg_npu_pipe_new(&host);
++        if (shared.pipe) {
++            lsfg_npu_pipe_set_connect(shared.pipe, lsfg_npu_local_open, &shared.config);
++        }
++    }
++    return shared.pipe;
++}
++
++VkImageMemoryBarrier MakeBarrier(VkImage image, VkAccessFlags src_access, VkAccessFlags dst_access,
++                                 VkImageLayout old_layout) {
++    return VkImageMemoryBarrier{
++        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++        .pNext = nullptr,
++        .srcAccessMask = src_access,
++        .dstAccessMask = dst_access,
++        .oldLayout = old_layout,
++        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
++        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++        .image = image,
++        .subresourceRange{
++            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++            .baseMipLevel = 0,
++            .levelCount = 1,
++            .baseArrayLayer = 0,
++            .layerCount = 1,
++        },
++    };
++}
++
++VkBufferImageCopy MakeBufferCopy(VkDeviceSize offset, u32 row_length, VkExtent2D extent) {
++    return VkBufferImageCopy{
++        .bufferOffset = offset,
++        .bufferRowLength = row_length,
++        .bufferImageHeight = 0,
++        .imageSubresource{
++            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++            .mipLevel = 0,
++            .baseArrayLayer = 0,
++            .layerCount = 1,
++        },
++        .imageOffset = {},
++        .imageExtent = {.width = extent.width, .height = extent.height, .depth = 1},
++    };
++}
++
++constexpr VkAccessFlags SHADER_ACCESS = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
++
++} // Anonymous namespace
++
++struct LsfgNpu::Impl {
++    explicit Impl(MemoryAllocator& memory_allocator_, Scheduler& scheduler_)
++        : memory_allocator{memory_allocator_}, scheduler{scheduler_} {}
++
++    [[nodiscard]] LsfgImage& Motion(size_t index) const {
++        switch (index) {
++        case 0:
++            return chain->GammaOutput(LSFG_MIP_LEVELS - 1);
++        case 1:
++            return chain->DeltaOutput1(LSFG_DELTA_INSTANCES - 1);
++        default:
++            return chain->DeltaOutput2(LSFG_DELTA_INSTANCES - 1);
++        }
++    }
++
++    [[nodiscard]] bool MakeBuffers();
++    void Quiesce();
++    void Close();
++    void Fail(const std::string& why, bool forever = false);
++
++    MemoryAllocator& memory_allocator;
++    Scheduler& scheduler;
++    LsfgChain* chain{};
++
++    vk::Buffer inputs;
++    vk::Buffer outputs;
++    std::array<VkDeviceSize, LSFG_MIP_LEVELS> input_offsets{};
++    std::array<std::array<VkDeviceSize, LSFG_NPU_IMAGES>, LSFG_MAX_GENERATIONS> output_offsets{};
++    VkExtent2D motion_extent{};
++    lsfg_npu_xfer transfer{};
++
++    bool busy{};
++    bool given_up{};
++    bool opened{};
++    bool unreported{};
++    u32 failures{};
++    u32 good_answers{};
++    u32 empty_answers{};
++    f64 total_ms{};
++    u32 total_answers{};
++    u64 number{};
++    Clock::time_point posted_at{};
++};
++
++bool LsfgNpu::Impl::MakeBuffers() {
++    transfer = {};
++    VkDeviceSize size = 0;
++    for (size_t level = 0; level < LSFG_MIP_LEVELS; ++level) {
++        const VkExtent2D extent = chain->FlowLevel(level).Extent();
++        if (extent.width == 0 || extent.height == 0) {
++            return false;
++        }
++        transfer.w[level] = extent.width;
++        transfer.h[level] = extent.height;
++        transfer.mip_stride[level] =
++            static_cast<u32>(Common::AlignUp<VkDeviceSize>(extent.width, EXCHANGE_ALIGNMENT));
++        input_offsets[level] = size;
++        size += Common::AlignUp<VkDeviceSize>(
++            static_cast<VkDeviceSize>(transfer.mip_stride[level]) * extent.height, EXCHANGE_ALIGNMENT);
++    }
++    const VkDeviceSize input_size = size;
++
++    motion_extent = Motion(0).Extent();
++    if (motion_extent.width != ((transfer.w[0] + 1) / 2 + 1) / 2 ||
++        motion_extent.height != ((transfer.h[0] + 1) / 2 + 1) / 2) {
++        return false;
++    }
++    for (size_t index = 0; index < LSFG_NPU_IMAGES; ++index) {
++        const LsfgImage& image = Motion(index);
++        if (image.Format() != LSFG_MOTION_FORMAT || image.Extent().width != motion_extent.width ||
++            image.Extent().height != motion_extent.height) {
++            return false;
++        }
++    }
++    transfer.ow = motion_extent.width;
++    transfer.oh = motion_extent.height;
++
++    size = 0;
++    const VkDeviceSize motion_size = Common::AlignUp<VkDeviceSize>(
++        static_cast<VkDeviceSize>(motion_extent.width) * motion_extent.height * MOTION_TEXEL_SIZE,
++        EXCHANGE_ALIGNMENT);
++    for (auto& set : output_offsets) {
++        for (auto& offset : set) {
++            offset = size;
++            size += motion_size;
++        }
++    }
++
++    inputs = CreateWrappedBuffer(memory_allocator, input_size, MemoryUsage::Download);
++    outputs = CreateWrappedBuffer(memory_allocator, size, MemoryUsage::Download);
++    if (!inputs.IsHostVisible() || !outputs.IsHostVisible()) {
++        return false;
++    }
++    for (size_t level = 0; level < LSFG_MIP_LEVELS; ++level) {
++        transfer.mip[level] = inputs.Mapped().data() + input_offsets[level];
++    }
++    for (size_t set = 0; set < LSFG_MAX_GENERATIONS; ++set) {
++        for (size_t index = 0; index < LSFG_NPU_IMAGES; ++index) {
++            transfer.mot[set][index] =
++                reinterpret_cast<u16*>(outputs.Mapped().data() + output_offsets[set][index]);
++        }
++    }
++    return true;
++}
++
++void LsfgNpu::Impl::Quiesce() {
++    lsfg_npu_pipe* const pipe = GetShared().pipe;
++    if (!pipe) {
++        return;
++    }
++    if (std::exchange(busy, false)) {
++        lsfg_npu_answer answer{};
++        lsfg_npu_pipe_join(pipe, &answer);
++    }
++    lsfg_npu_pipe_mot_release(pipe, 0);
++}
++
++void LsfgNpu::Impl::Close() {
++    Quiesce();
++    if (lsfg_npu_pipe* const pipe = GetShared().pipe) {
++        lsfg_npu_pipe_close(pipe);
++    }
++    opened = false;
++}
++
++void LsfgNpu::Impl::Fail(const std::string& why, bool forever) {
++    good_answers = 0;
++    opened = false;
++    if (++failures < MAX_FAILURES && !forever) {
++        LOG_WARNING(Render_Vulkan, "NPU frame generation failed ({}), it will be tried again", why);
++        VideoCore::FrameGen::SetNpuReport({.state = NpuState::Opening, .milliseconds = 0.0f, .reason = why});
++        return;
++    }
++    given_up = true;
++    Close();
++    LOG_ERROR(Render_Vulkan, "NPU frame generation given up ({}), the GPU does it", why);
++    VideoCore::FrameGen::SetNpuReport({.state = NpuState::Failed, .milliseconds = 0.0f, .reason = why});
++}
++
++LsfgNpu::LsfgNpu(MemoryAllocator& memory_allocator, Scheduler& scheduler)
++    : impl{std::make_unique<Impl>(memory_allocator, scheduler)} {}
++
++LsfgNpu::~LsfgNpu() {
++    Detach();
++    VideoCore::FrameGen::SetNpuReport({});
++}
++
++void LsfgNpu::Attach(LsfgChain& chain) {
++    Detach();
++    if (impl->given_up) {
++        return;
++    }
++
++    const auto directories = VideoCore::FrameGen::GetNpuDirectories();
++    if (directories.library.empty() || directories.parameters.empty() || !GetPipe()) {
++        impl->Fail("the NPU's program is not installed", true);
++        return;
++    }
++
++    impl->chain = &chain;
++    bool made = false;
++    try {
++        made = impl->MakeBuffers();
++    } catch (const vk::Exception& exception) {
++        LOG_ERROR(Render_Vulkan, "NPU exchange buffers: {}", exception.what());
++    }
++    if (!made) {
++        Detach();
++        impl->Fail("no exchange buffers for this resolution", true);
++        return;
++    }
++
++    // Read by the pipe when it connects, on this thread. The engine keeps its own copy.
++    Shared& shared = GetShared();
++    shared.dsp_dir = directories.library;
++    shared.params_dir = directories.parameters;
++    shared.dll_path = Common::FS::PathToUTF8String(VideoCore::FrameGen::GetLosslessDllPath());
++    lsfg_npu_local_config_init(&shared.config);
++    shared.config.dsp_dir = shared.dsp_dir.c_str();
++    shared.config.params_dir = shared.params_dir.c_str();
++    shared.config.dll_path = shared.dll_path.c_str();
++    shared.config.log = OnEngineLog;
++
++    ++shared.epoch;
++    shared.inputs = &impl->inputs;
++    shared.scheduler = &impl->scheduler;
++    VideoCore::FrameGen::SetNpuReport({.state = NpuState::Opening, .milliseconds = 0.0f, .reason = {}});
++}
++
++void LsfgNpu::Detach() {
++    if (!impl->chain) {
++        return;
++    }
++    impl->Close();
++    // The worker holds no frame now, so nothing below is in use.
++    Shared& shared = GetShared();
++    shared.scheduler = nullptr;
++    shared.inputs = nullptr;
++    impl->chain = nullptr;
++    impl->inputs.reset();
++    impl->outputs.reset();
++}
++
++bool LsfgNpu::IsAttached() const {
++    return impl->chain != nullptr;
++}
++
++bool LsfgNpu::Ready() {
++    if (!impl->chain || impl->given_up || impl->busy) {
++        return false;
++    }
++    lsfg_npu_pipe* const pipe = GetShared().pipe;
++
++    int hello = 0;
++    if (lsfg_npu_pipe_service(pipe, &impl->transfer, 0, nullptr, nullptr, &hello) == 0) {
++        if (hello < 0) {
++            impl->Fail(hello == LSFG_NPU_READY_FLOW_MEMORY
++                           ? "not enough NPU memory for this motion resolution"
++                           : TakeReason("the NPU refused this motion resolution"),
++                       hello == LSFG_NPU_READY_FLOW_MEMORY);
++        }
++        return false;
++    }
++    if (!impl->opened) {
++        if (lsfg_npu_pipe_motion_ok(pipe) == 0 || lsfg_npu_pipe_start(pipe) == 0) {
++            impl->Fail("the NPU's motion does not fit", true);
++            return false;
++        }
++        impl->opened = true;
++        impl->unreported = true;
++        impl->empty_answers = 0;
++        impl->total_ms = 0.0;
++        impl->total_answers = 0;
++    }
++    return true;
++}
++
++size_t LsfgNpu::GenerationCap() const {
++    lsfg_npu_pipe* const pipe = GetShared().pipe;
++    return pipe ? std::min<size_t>(lsfg_npu_pipe_gen_cap(pipe), LSFG_MAX_GENERATIONS) : 0;
++}
++
++bool LsfgNpu::IsBusy() const {
++    return impl->busy;
++}
++
++LsfgNpu::Answer LsfgNpu::Join() {
++    lsfg_npu_pipe* const pipe = GetShared().pipe;
++    lsfg_npu_answer answer{};
++    const bool ok = lsfg_npu_pipe_join(pipe, &answer) != 0;
++    impl->busy = false;
++
++    if (!ok) {
++        if (GetShared().inputs_late.exchange(false)) {
++            // The GPU was stuck behind something else, and the NPU was never asked.
++            return {};
++        }
++        const std::string why = TakeReason("the NPU did not answer in time");
++        lsfg_npu_pipe_drop(pipe, "late or failed", 0);
++        impl->Fail(why);
++        return {};
++    }
++    GetShared().inputs_late = false;
++
++    if (answer.sets <= 0) {
++        if (++impl->empty_answers >= MAX_EMPTY_ANSWERS) {
++            impl->Fail("the NPU gives no motion", true);
++            return {};
++        }
++        return {.ok = true, .sets = 0};
++    }
++    impl->empty_answers = 0;
++    if (++impl->good_answers >= FORGIVING_ANSWERS) {
++        impl->failures = 0;
++    }
++    impl->total_ms += answer.ms[2];
++    if (++impl->total_answers >= REPORT_ANSWERS || std::exchange(impl->unreported, false)) {
++        VideoCore::FrameGen::SetNpuReport({
++            .state = NpuState::Running,
++            .milliseconds = static_cast<f32>(impl->total_ms / impl->total_answers),
++            .reason = {},
++        });
++        impl->total_ms = 0.0;
++        impl->total_answers = 0;
++    }
++
++    impl->outputs.Flush();
++    return {.ok = true, .sets = static_cast<size_t>(answer.sets)};
++}
++
++f64 LsfgNpu::MillisecondsSincePost() const {
++    return std::chrono::duration<f64, std::milli>(Clock::now() - impl->posted_at).count();
++}
++
++void LsfgNpu::RecordReadback(vk::CommandBuffer cmdbuf) {
++    std::array<VkImageMemoryBarrier, LSFG_MIP_LEVELS> barriers;
++    for (size_t level = 0; level < LSFG_MIP_LEVELS; ++level) {
++        barriers[level] =
++            MakeBarrier(impl->chain->FlowLevel(level).Handle(), VK_ACCESS_SHADER_WRITE_BIT,
++                        VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL);
++    }
++    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
++                           {}, {}, barriers);
++
++    for (size_t level = 0; level < LSFG_MIP_LEVELS; ++level) {
++        const LsfgImage& image = impl->chain->FlowLevel(level);
++        cmdbuf.CopyImageToBuffer(image.Handle(), VK_IMAGE_LAYOUT_GENERAL, *impl->inputs,
++                                 MakeBufferCopy(impl->input_offsets[level],
++                                                impl->transfer.mip_stride[level], image.Extent()));
++        barriers[level].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++        barriers[level].dstAccessMask = SHADER_ACCESS;
++    }
++
++    static constexpr VkMemoryBarrier HOST_BARRIER{
++        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++        .pNext = nullptr,
++        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
++    };
++    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
++                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0,
++                           HOST_BARRIER, {}, barriers);
++}
++
++void LsfgNpu::RecordMotion(vk::CommandBuffer cmdbuf, size_t set) {
++    std::array<VkImageMemoryBarrier, LSFG_NPU_IMAGES> barriers;
++    for (size_t index = 0; index < barriers.size(); ++index) {
++        LsfgImage& image = impl->Motion(index);
++        const bool fresh = image.Layout() == VK_IMAGE_LAYOUT_UNDEFINED;
++        barriers[index] = MakeBarrier(image.Handle(), fresh ? 0 : SHADER_ACCESS,
++                                      VK_ACCESS_TRANSFER_WRITE_BIT, image.Layout());
++        image.SetLayout(VK_IMAGE_LAYOUT_GENERAL);
++    }
++    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
++                           {}, {}, barriers);
++
++    for (size_t index = 0; index < barriers.size(); ++index) {
++        cmdbuf.CopyBufferToImage(
++            *impl->outputs, impl->Motion(index).Handle(), VK_IMAGE_LAYOUT_GENERAL,
++            MakeBufferCopy(impl->output_offsets[set][index], 0, impl->motion_extent));
++        barriers[index].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++        barriers[index].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
++        barriers[index].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
++    }
++    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++                           {}, {}, barriers);
++}
++
++void LsfgNpu::Post(u64 tick, size_t generations, bool follows) {
++    lsfg_npu_pipe* const pipe = GetShared().pipe;
++    const u64 token = (GetShared().epoch.load() << TICK_BITS) | tick;
++
++    // A number that does not follow the last one makes the NPU start its history again.
++    impl->number += follows ? 1 : 3;
++    impl->busy = true;
++    impl->posted_at = Clock::now();
++    GetShared().inputs_late = false;
++
++    // The uploads of the answer joined before were submitted no later than this tick.
++    lsfg_npu_pipe_mot_release(pipe, token);
++    lsfg_npu_pipe_post(pipe, token, impl->number, &impl->transfer, INPUT_TIMEOUT_MS,
++                       ANSWER_TIMEOUT_MS, 0,
++                       static_cast<int>(std::clamp<size_t>(generations, 1, LSFG_MAX_GENERATIONS)));
++}
++
++} // namespace Vulkan
+diff --git a/src/video_core/renderer_vulkan/present/lsfg_npu.h b/src/video_core/renderer_vulkan/present/lsfg_npu.h
+new file mode 100644
+index 000000000..5a7a46524
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/present/lsfg_npu.h
+@@ -0,0 +1,75 @@
++// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++// The exchange with the NPU follows Droid Deck's lsfg_npu_host.cpp (GPL-3.0-or-later), which in turn drives
++// lsfg-hexagon (GPL-3.0-or-later).
++
++#pragma once
++
++#include <memory>
++
++#include "common/common_types.h"
++#include "video_core/vulkan_common/vulkan_wrapper.h"
++
++namespace Vulkan {
++
++class LsfgChain;
++class MemoryAllocator;
++class Scheduler;
++
++/// Runs LSFG's motion estimation on the phone's Hexagon NPU. The GPU makes the flow levels of a game frame, the
++/// NPU answers with the three motion images the generate pass reads.
++/// One frame is with the NPU at a time: Post, then Join before the next Post.
++class LsfgNpu {
++public:
++    struct Answer {
++        /// The NPU answered. False: it was late or failed, and this frame has no motion.
++        bool ok{};
++        /// Motion sets that can be uploaded with RecordMotion. Zero while the NPU's history is short.
++        size_t sets{};
++    };
++
++    explicit LsfgNpu(MemoryAllocator& memory_allocator, Scheduler& scheduler);
++    ~LsfgNpu();
++
++    LsfgNpu(const LsfgNpu&) = delete;
++    LsfgNpu& operator=(const LsfgNpu&) = delete;
++
++    /// Takes the chain whose images are exchanged. The GPU must be done with the chain before.
++    void Attach(LsfgChain& chain);
++
++    /// Lets go of the chain and the NPU. The GPU must be done with the chain.
++    void Detach();
++
++    [[nodiscard]] bool IsAttached() const;
++
++    /// True when a frame can be posted. Opens the NPU in the background when it is not open. Never blocks.
++    [[nodiscard]] bool Ready();
++
++    /// Generated frames per game frame the NPU can give the motion of.
++    [[nodiscard]] size_t GenerationCap() const;
++
++    [[nodiscard]] bool IsBusy() const;
++
++    /// Takes the answer of the posted frame, waiting for it for a bounded time.
++    [[nodiscard]] Answer Join();
++
++    /// Time since the last Post.
++    [[nodiscard]] f64 MillisecondsSincePost() const;
++
++    /// Copies the flow levels of the current frame where the NPU's worker reads them.
++    void RecordReadback(vk::CommandBuffer cmdbuf);
++
++    /// Copies a motion set of the last answer into the images the generate pass reads.
++    void RecordMotion(vk::CommandBuffer cmdbuf, size_t set);
++
++    /// Hands over the frame whose RecordReadback is submitted with tick.
++    /// follows: the frame comes right after the one posted before.
++    void Post(u64 tick, size_t generations, bool follows);
++
++private:
++    struct Impl;
++    std::unique_ptr<Impl> impl;
++};
++
++} // namespace Vulkan
+diff --git a/src/video_core/renderer_vulkan/renderer_vulkan.cpp b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+index 57b2048ba..667afc6e6 100644
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+@@ -245,9 +245,11 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
+         scheduler.Flush(*generated->render_ready);
+         present_manager.Present(generated);
+     }
+-#endif
+-
++    frame_gen.Finalize(frame);
++    frame_gen.OnSubmitted(scheduler.Flush(*frame->render_ready));
++#else
+     scheduler.Flush(*frame->render_ready);
++#endif
+ 
+     present_manager.Present(frame);
+ #ifdef HAS_LSFG
+diff --git a/src/video_core/renderer_vulkan/vk_master_semaphore.cpp b/src/video_core/renderer_vulkan/vk_master_semaphore.cpp
+index 4fb346792..fdc3701ee 100644
+--- a/src/video_core/renderer_vulkan/vk_master_semaphore.cpp
++++ b/src/video_core/renderer_vulkan/vk_master_semaphore.cpp
+@@ -110,6 +110,34 @@ void MasterSemaphore::Wait(u64 tick) {
+     Refresh();
+ }
+ 
++bool MasterSemaphore::WaitFor(u64 tick, std::chrono::nanoseconds timeout) noexcept {
++    if (IsFree(tick)) {
++        return true;
++    }
++    if (semaphore) {
++        try {
++            if (timeout.count() > 0 && !semaphore.Wait(tick, static_cast<u64>(timeout.count()))) {
++                return false;
++            }
++            Refresh();
++        } catch (const vk::Exception&) {
++            // The device is lost. The threads that own it report that.
++            return false;
++        }
++        return IsFree(tick);
++    }
++
++    // The wait thread publishes the ticks, and an atomic has no wait with a time limit.
++    const auto deadline = std::chrono::steady_clock::now() + timeout;
++    while (!IsFree(tick)) {
++        if (std::chrono::steady_clock::now() >= deadline) {
++            return false;
++        }
++        std::this_thread::sleep_for(std::chrono::microseconds(200));
++    }
++    return true;
++}
++
+ VkResult MasterSemaphore::SubmitQueue(vk::CommandBuffer& cmdbuf, vk::CommandBuffer& upload_cmdbuf,
+                                       VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
+                                       u64 host_tick) {
+diff --git a/src/video_core/renderer_vulkan/vk_master_semaphore.h b/src/video_core/renderer_vulkan/vk_master_semaphore.h
+index f580c25d3..98b544ae2 100644
+--- a/src/video_core/renderer_vulkan/vk_master_semaphore.h
++++ b/src/video_core/renderer_vulkan/vk_master_semaphore.h
+@@ -7,6 +7,7 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <chrono>
+ #include <condition_variable>
+ #include <deque>
+ #include <mutex>
+@@ -54,6 +55,9 @@ public:
+     /// Waits for a tick to be hit on the GPU
+     void Wait(u64 tick);
+ 
++    /// Waits for a tick to be hit on the GPU for a limited time, from any thread. Returns false if it was not.
++    [[nodiscard]] bool WaitFor(u64 tick, std::chrono::nanoseconds timeout) noexcept;
++
+     /// Submits the device graphics queue, updating the tick as necessary
+     VkResult SubmitQueue(vk::CommandBuffer& cmdbuf, vk::CommandBuffer& upload_cmdbuf,
+                          VkSemaphore signal_semaphore, VkSemaphore wait_semaphore, u64 host_tick);
+-- 
+2.43.0
+

@@ -1,27 +1,35 @@
-# Eden S25 stabile r7
+# Eden S25 stabile r10
 
-Base: Eden master `e6bedeeef9` (11 dicembre 2026), come la r6. Serie principale 0001-0021: tutte le 15 patch della r6 (4 mie + 11 da Lemon) più 6 nuove a basso rischio. Le patch di prova P1 (rendering condizionale) e P2 (pagine volatili) restano fuori.
+Base: Eden master `e6bedeeef9` (11 dicembre 2026), come la r7. Serie principale 0001-0024: tutte le 21 patch della r7 più 3 nuove per la generazione dei frame. Le patch di prova P1 (rendering condizionale) e P2 (pagine volatili) restano fuori. I numeri r8 e r9 sono andati alla prova della NPU.
 
-Si installa come aggiornamento sopra Eden S25 r4/r5/r6: stessa firma (la chiave di debug fissa di Eden) e versionCode più alto, quindi giochi, salvataggi e impostazioni restano.
+Si installa come aggiornamento sopra Eden S25 r4/r5/r6/r7: stessa firma (la chiave di debug fissa di Eden) e versionCode più alto, quindi giochi, salvataggi e impostazioni restano. L'app separata "Eden S25 NPU" non serve più e si può disinstallare.
 
-## Novità rispetto alla r6
+## Novità rispetto alla r7
 
-- **0016 Ordine delle query di occlusione** (Eden master `8aeb5cdd3`, PR #4736). Con "GPU fence behavior" su Immediate, un risultato di occlusione vecchio poteva arrivare al gioco dopo un segnale di "lavoro finito" più recente: il gioco leggeva un valore vecchio e saltava oggetti visibili. Si vedeva come sfondi o oggetti che lampeggiano in ordine sparso (Ender Magnolia). Ora i risultati di occlusione arrivano prima dei segnali che li seguono, senza bloccare CPU e GPU. Utile perché Immediate è l'impostazione consigliata qui.
-- **0017 Menu laterale e tasto Start** (Eden master `d0429c78e`, PR #4926). "Riprendi gioco" chiude anche il menu laterale; Start su un controller riprende il gioco; corretto l'inverti Conferma/Annulla con il menu delle impostazioni rapide. Solo interfaccia Android.
-- **0018 Ordine del decoder delle texture** (Lemon `9072248e3`). Il thread che decodifica le texture si ferma prima che i suoi dati vengano liberati: chiudendo un gioco mentre una texture era in decodifica, si poteva scrivere in memoria già liberata.
-- **0019 Liberazione della memoria GPU senza gare** (Lemon `3fcd0198e`). Quando il gioco libera memoria GPU (dal thread di nvservices), Eden non registra più comandi Vulkan mentre il thread della GPU li sta inviando: chiudeva l'app con un crash in `BeginRenderPassImpl`. I framebuffer tolti vengono distrutti al frame successivo, sul thread della GPU.
-- **0020 Mappatura diretta NCE scelta per ogni gioco** (Lemon `fb5fc1415`, adattata). Prima, dopo un gioco con NCE, la mappatura diretta restava accesa: un gioco avviato dopo senza NCE (per esempio con il backend CPU cambiato, o un titolo a 36 bit) falliva ogni mappatura e perdeva memoria a ogni avvio. Ora ogni caricamento sceglie la modalità giusta. Con NCE sempre acceso non cambia nulla.
-- **0021 Due crash Android** (Lemon `e93c23dde`, percorsi adattati a Eden). Il tasto "Fetch" del gestore driver non chiude più l'app dopo che Android ha ricreato la schermata; la procedura di primo avvio non va più in crash se il suo stato viene salvato prima che la schermata esista.
+- **0022 Lossless Scaling 3.3**. La `Lossless.dll` nuova, che la r7 rifiutava, viene accettata: gli shader vengono convertiti sul telefono. Le DLL di prima funzionano come prima.
+- **0023 Prova della NPU**. In Impostazioni > Lossless Scaling, "Prova la NPU" dice se Eden riesce ad aprirla e, con la DLL installata, quanti ms ci mette per frame.
+- **0024 Movimento calcolato sulla NPU** (opzione nuova, **spenta di base**). La generazione dei frame può spostare dalla GPU alla NPU il calcolo del movimento, che è una parte pesante del lavoro. La GPU disegna ancora i frame generati. In cambio tutto si vede con un frame di gioco di ritardo in più. Se la NPU non si apre, è in ritardo o dà un errore, torna a lavorare la GPU senza chiudere il gioco. Con l'opzione spenta la generazione dei frame funziona come nella r7.
 
-## Guardato e lasciato fuori
+## Come si accende
 
-- Eden master dopo l'11 dicembre: il resto sono modifiche desktop, traduzioni, il porting ai moduli C++20 e una sovrapposizione del file system per i port nativi (#4890, tocca il codice dei file: tenuta fuori per non avvicinarsi ai salvataggi). Per questo la base resta `e6bedeeef9`.
-- Lemon `65fd4bea6`: tocca il servizio delle miniature dei salvataggi, quindi fuori.
-- Lemon `36b81cdef` (limite dei gruppi nei dispatch indiretti): aggiunge un piccolo passaggio compute a ogni dispatch indiretto, cioè lavoro in più per un crash raro.
-- Lemon `54b4b5dcd` (shared memory dei compute oltre 32 KiB in uno storage buffer): grande modifica al ricompilatore degli shader, rischio non basso.
-- Già presenti in Eden: le correzioni HID su movimento e connessione dei controller, i limiti degli effetti audio, il limite dei buffer di transform feedback.
-- Variabili d'ambiente del driver, funzioni online e amici di Lemon: funzioni nuove, non correzioni.
+1. Installa la tua `Lossless.dll` in Impostazioni > Lossless Scaling.
+2. Tieni premuto un gioco, apri **Frame generation** e accendi **Frame generation** e **Calcola il movimento sulla NPU**. La scelta vale per quel gioco.
+3. Accendi le statistiche a schermo. Nel gioco compare "FG: NPU 9.1 ms" (il numero cambia) se lavora la NPU, "FG: apro la NPU" mentre parte, "FG: GPU (NPU: motivo)" se ha rinunciato.
 
-## Non verificato
+La prima volta la NPU parte dopo qualche secondo, perché prepara i parametri dalla DLL. Intanto lavora la GPU.
 
-Compilato solo su GitHub Actions, non provato sul telefono. Se un gioco si rompe solo con la r7, la r6 resta disponibile e le patch nuove si tolgono una alla volta.
+## Limiti
+
+- Usa LSFG 3.1: LSFG 4 non ha una versione per la NPU.
+- La risoluzione del movimento deve essere di almeno 256 pixel per lato. Se la NPU non ha abbastanza memoria per quella scelta, resta la GPU: in quel caso abbassa la risoluzione del movimento.
+- `Lossless.dll` non è compresa: serve la propria copia.
+
+## Verificato e non verificato
+
+Verificato al computer, con una NPU simulata: con x2, x3 e x4 i frame generati sono identici a quelli della GPU, solo un frame di gioco più tardi. NPU che si chiude, lenta, senza memoria o assente: il gioco continua sulla GPU.
+
+Non verificato sul telefono: la velocità della NPU dentro un gioco, il consumo e il calore. Se qualcosa non va, spegni l'opzione; la r7 resta disponibile.
+
+## Da dove viene il codice
+
+Conversione degli shader e scambio con la NPU: Droid Deck (GPL-3.0) e DXVK (zlib). Programma per la NPU: lsfg-hexagon (GPL-3.0). Commit esatti in `npu/fetch-sources.sh`, licenze in `npu/licenses/`.

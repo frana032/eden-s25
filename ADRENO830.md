@@ -1,6 +1,6 @@
 # Eden nightly + Lemon + patch mie, solo per Adreno 830 (S25, Turnip)
 
-Base: Eden master (mirror) e6bedeeef9, 11 dicembre 2026 (anche per la r7).
+Base: Eden master (mirror) e6bedeeef9, 11 dicembre 2026 (anche per la r7 e la r10).
 Lemon (Ghael-V/Lemon-Project, v1.7.1) è un fork Android di Eden staccato a metà settembre 2026: ho confrontato le sue modifiche lato emulatore con Eden nightly e portato quelle che servono all'830.
 Licenza: Eden e Lemon sono entrambi GPL-3.0-or-later.
 
@@ -60,6 +60,16 @@ Eden master fino al 17 dicembre: 12 commit, quasi tutti desktop, traduzioni e mo
 
 Lasciate fuori: 65fd4bea6 (miniature dei salvataggi), 36b81cdef (passaggio compute in più per ogni dispatch indiretto), 54b4b5dcd (riscrittura della shared memory nel ricompilatore). Già in Eden: npad (movimento e connessione), effetti audio, transform feedback.
 
+## Round del 24 dicembre: r10, frame generation sulla NPU
+
+Tre patch, base sempre e6bedeeef9. Niente di nuovo da Eden o Lemon.
+
+- **0022 Lossless Scaling 3.3**: la DLL nuova ha solo shader D3D11; vengono convertiti sul telefono con il traduttore di DXVK preso da Droid Deck.
+- **0023 Prova della NPU**: in Impostazioni > Lossless Scaling, dice se Eden apre la NPU e quanto ci mette.
+- **0024 Movimento sulla NPU**: opzione spenta di base. La GPU prepara i 7 livelli e disegna i frame, la NPU (lsfg-hexagon) calcola il movimento tra i due. La risposta arriva mentre si disegna il frame dopo, quindi tutto si vede un frame di gioco più tardi. Se la NPU non si apre, è in ritardo o dà errore, torna la GPU; dopo tre errori la NPU resta ferma fino al riavvio del gioco. LSFG 4 non ha una versione per la NPU, quindi resta LSFG 3.1.
+
+Guadagno atteso: su AYN Thor (8 Gen 2) Droid Deck ha misurato la GPU a 3,3 ms per frame invece di 5,8 a x2. Sull'S25 non misurato, consumo compreso.
+
 ## Da Lemon scartato
 
 - Salto dei compute in attesa di shader (e00fb66afe): Lemon stesso l'ha ritirato, rompe il rendering.
@@ -67,7 +77,7 @@ Lasciate fuori: 65fd4bea6 (miniature dei salvataggi), 36b81cdef (passaggio compu
 - Patch legate ai salvataggi rapidi e ai download delle immagini (3d1550bb67, 400d00e239, 9475b088b8, e422bbb67f; la 3a979a33ee è ora la prova P2): grandi, dipendono da altro codice di Lemon.
 - Geometry shader con effetti collaterali (30ec64fbfd): correzione per Marvel Ultimate Alliance 3, 489 righe; da prendere solo se serve per quel gioco.
 - Scritture a 8/16 bit con due atomici (f37dcd9823): serve al driver Qualcomm proprietario, non a Turnip.
-- Frame generation, ASTC per Mali, driver Lemon-Ade inclusi: non servono all'S25 o non sono lato emulatore.
+- Frame generation di Lemon, ASTC per Mali, driver Lemon-Ade inclusi: non servono all'S25 o non sono lato emulatore.
 
 ## Non verificato
 

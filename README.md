@@ -12,9 +12,11 @@ It is Eden nightly, plus the emulator-side changes from [Lemon](https://github.c
 
 | Release | What it is | Use it for |
 |---|---|---|
-| `s25-e6bedeeef9-r7` (latest) | Stable: main series 0001-0021 | Everyday use |
-| `s25-e6bedeeef9-r6` | Earlier stable: 0001-0015 | Fallback |
+| `s25-e6bedeeef9-r10` (latest) | Stable: main series 0001-0024, with optional NPU frame generation | Everyday use |
+| `s25-e6bedeeef9-r7` | Earlier stable: 0001-0021 | Fallback |
+| `s25-e6bedeeef9-r6` | Older stable: 0001-0015 | Fallback |
 | `s25-e6bedeeef9-r4` | Older stable: 0001-0011 | Fallback |
+| `s25-e6bedeeef9-r9-prova-npu` (pre-release) | Separate app with the NPU test only; its source is the `prova-npu` branch | Superseded by r10 |
 | `s25-e6bedeeef9-r5-prova` (pre-release) | 0001-0012 + both experimental patches | Testing; may glitch |
 
 Each release has one APK, `app-mainline-release.apk`.
@@ -46,6 +48,9 @@ Each release has one APK, `app-mainline-release.apk`.
 | 0019 Unmap race | Lemon `3fcd0198e` | Freeing guest GPU memory no longer records into the Vulkan command chunk while the GPU thread submits it: fixes a crash in `BeginRenderPassImpl` | low |
 | 0020 NCE direct mapping | Lemon `fb5fc1415`, adapted | Each program load picks NCE direct mapping again: a game run without NCE after one with NCE (same app session) no longer fails every mapping and leaks memory | low |
 | 0021 Two Android crashes | Lemon `e93c23dde`, paths moved | The driver manager's Fetch button no longer closes the app after Android recreated the screen; the setup wizard no longer crashes when its state is saved early | low (Android UI only) |
+| 0022 Lossless Scaling 3.3 | mine; translator from [Droid Deck](https://github.com/Droid-Deck/DroidDeck) (PR #4599) and DXVK | Accepts a `Lossless.dll` whose shaders are D3D11 bytecode only, by translating them on the phone. Older DLLs load as before | low |
+| 0023 NPU test | mine; engine from [lsfg-hexagon](https://github.com/daniel-h-0/lsfg-hexagon) | Settings > Lossless Scaling > Test the NPU: says whether the phone lets Eden open its Hexagon NPU and, with the DLL installed, how long a frame's motion estimation takes there | low (runs only when tapped) |
+| 0024 Motion on the NPU | mine, after Droid Deck's `lsfg_npu_host.cpp` | **Off by default.** Frame generation option that moves LSFG 3.1's motion estimation from the GPU to the NPU. Frames are shown one game frame later. Falls back to the GPU if the NPU doesn't open, is late or fails | none when off; medium when on |
 
 ### Experimental (`patches-prova/`, only when the build's "prova" box is ticked)
 
@@ -54,13 +59,21 @@ Each release has one APK, `app-mainline-release.apk`.
 | P1 Conditional rendering | mine | Lets Turnip use host conditional rendering again, so the GPU skips hidden draws | medium: Eden turned it off for Turnip glitches |
 | P2 Volatile pages | Lemon `3a979a33ee`, rewritten for Eden's memory code | A page the game rewrites every frame stops faulting on each write; the GPU caches over it are invalidated before each command list and present. Lemon measured up to about two CPU cores saved in one game | medium-high: stale data or glitches for a frame are possible |
 
+### Frame generation on the NPU
+
+1. Install your own `Lossless.dll` under Settings > Lossless Scaling and tap **Test the NPU** there.
+2. Press and hold a game, open **Frame generation**, and turn on frame generation and **Estimate motion on the NPU**. The choice is per game.
+3. With the statistics overlay on, a running game shows `FG: NPU 9.1 ms` when the NPU does the work, `FG: opening the NPU` while it starts, or `FG: GPU (NPU: reason)` if it was given up.
+
+The first start with a new motion resolution takes a few seconds, while the parameters are made from the DLL; the GPU works meanwhile. Sources and versions: `npu/fetch-sources.sh` takes the third-party code from pinned commits, and `npu/libthorflow_skel.so` is lsfg-hexagon's `build_dsp.sh` at commit `984b772a` (Ubuntu 24.04's clang-18 and lld-18, SHA-256 `ad59bdfd...`). `Lossless.dll` is not here and is not in any release: it is a paid program, bring your own copy.
+
 ## Install
 
 1. Download the APK from a release.
 2. Install it. It uses the package `dev.eden.eden_emulator.s25`, so it sits next to the official Eden and has its own data; set up keys, firmware and games again.
 3. In Eden S25, pick the Turnip driver under the GPU driver manager.
 
-The APK is signed with the fixed debug key that ships in Eden's source tree, so every release here has the same signature. A newer release installs as an update over an older one (r4 → r5 → r6 → r7), keeping games, saves and settings. Each build has a higher versionCode (Eden derives it from the build time). Android may ask to allow installing from this source.
+The APK is signed with the fixed debug key that ships in Eden's source tree, so every release here has the same signature. A newer release installs as an update over an older one (r4 → r6 → r7 → r10), keeping games, saves and settings. Each build has a higher versionCode (Eden derives it from the build time). Android may ask to allow installing from this source.
 
 ## Recommended settings
 
@@ -87,5 +100,6 @@ The workflow only runs when started by hand; pushes don't start it. A build take
 - [Eden](https://github.com/eden-emulator/mirror) and its contributors, building on yuzu and Citra
 - The Lemon-Ade team, for [Lemon](https://github.com/Ghael-V/Lemon-Project); the tables above name the Lemon commit behind each patch taken from it
 - Mesa's Turnip developers
+- [Droid Deck](https://github.com/Droid-Deck/DroidDeck) and [lsfg-hexagon](https://github.com/daniel-h-0/lsfg-hexagon) for the NPU frame generation (both GPL-3.0-or-later; the latter includes BacterIA's weights, MIT), [DXVK](https://github.com/doitsujin/dxvk)'s DXBC translator (zlib). Their licence texts are in `npu/licenses/`
 
 Eden and Lemon are licensed GPL-3.0-or-later, and so are the patches in this repository. This is a personal, unofficial build; it is not affiliated with the Eden or Lemon projects.

@@ -1,0 +1,408 @@
+From e13c770bb43a41529e465b229debf8c8a8ba4e47 Mon Sep 17 00:00:00 2001
+From: Eden S25 <ci@localhost>
+Date: Wed, 23 Dec 2026 15:11:10 +0000
+Subject: [PATCH 23/24] Android: a test for the phone's NPU in the Lossless
+ Scaling page
+
+Opens and closes a session on the Hexagon NPU with lsfg-hexagon and says which step stopped it: the library,
+the session, the program, the hardware. With Lossless.dll installed it also runs LSFG's motion estimation on
+a moving pattern and shows the time of a frame. Nothing of the games' frame generation uses the NPU yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/android/app/src/main/AndroidManifest.xml  |   3 +
+ .../fragments/LosslessManagerFragment.kt      |  26 ++++
+ .../java/org/yuzu/yuzu_emu/utils/NpuProbe.kt  | 133 ++++++++++++++++++
+ src/android/app/src/main/jni/CMakeLists.txt   |   4 +
+ src/android/app/src/main/jni/native_npu.cpp   |  82 +++++++++++
+ .../app/src/main/res/values-it/strings.xml    |  27 +++-
+ .../app/src/main/res/values/strings.xml       |  24 ++++
+ 7 files changed, 298 insertions(+), 1 deletion(-)
+ create mode 100644 src/android/app/src/main/java/org/yuzu/yuzu_emu/utils/NpuProbe.kt
+ create mode 100644 src/android/app/src/main/jni/native_npu.cpp
+
+diff --git a/src/android/app/src/main/AndroidManifest.xml b/src/android/app/src/main/AndroidManifest.xml
+index 3ad3f1cc5..f4918a202 100644
+--- a/src/android/app/src/main/AndroidManifest.xml
++++ b/src/android/app/src/main/AndroidManifest.xml
+@@ -49,6 +49,9 @@ SPDX-License-Identifier: GPL-3.0-or-later
+         tools:targetApi="33"
+         android:enableOnBackInvokedCallback="true">
+ 
++        <!-- Qualcomm's NPU library, only where the phone has it and lets apps load it -->
++        <uses-native-library android:name="libcdsprpc.so" android:required="false" />
++
+         <meta-data android:name="com.samsung.android.gamehub" android:value="true" />
+         <meta-data android:name="com.xiaomi.gamecenter.sdk.service.enabled" android:value="true" />
+         <meta-data android:name="com.asus.gamecenter.gamebooster" android:value="true" />
+diff --git a/src/android/app/src/main/java/org/yuzu/yuzu_emu/fragments/LosslessManagerFragment.kt b/src/android/app/src/main/java/org/yuzu/yuzu_emu/fragments/LosslessManagerFragment.kt
+index 52cb887fd..7eb127687 100644
+--- a/src/android/app/src/main/java/org/yuzu/yuzu_emu/fragments/LosslessManagerFragment.kt
++++ b/src/android/app/src/main/java/org/yuzu/yuzu_emu/fragments/LosslessManagerFragment.kt
+@@ -22,6 +22,7 @@ import org.yuzu.yuzu_emu.databinding.FragmentLosslessManagerBinding
+ import org.yuzu.yuzu_emu.features.fetcher.SpacingItemDecoration
+ import org.yuzu.yuzu_emu.model.HomeSetting
+ import org.yuzu.yuzu_emu.utils.LosslessScalingHelper
++import org.yuzu.yuzu_emu.utils.NpuProbe
+ import org.yuzu.yuzu_emu.utils.ViewUtils.updateMargins
+ import org.yuzu.yuzu_emu.utils.collect
+ 
+@@ -91,6 +92,16 @@ class LosslessManagerFragment : Fragment() {
+                 R.string.lossless_scaling_locked_description,
+                 LosslessScalingHelper.statusText
+             ),
++            HomeSetting(
++                R.string.npu_test,
++                R.string.npu_test_description,
++                R.drawable.ic_system,
++                { runNpuTest() },
++                { !NativeLibrary.isRunning() },
++                R.string.lossless_scaling_locked,
++                R.string.npu_test_locked_description,
++                NpuProbe.statusText
++            ),
+             HomeSetting(
+                 R.string.lossless_scaling_remove,
+                 R.string.lossless_scaling_remove_description,
+@@ -111,6 +122,21 @@ class LosslessManagerFragment : Fragment() {
+         )
+     }
+ 
++    private fun runNpuTest() {
++        val context = requireContext().applicationContext
++        ProgressDialogFragment.newInstance(
++            requireActivity(),
++            R.string.npu_test_running,
++            false
++        ) { _, _ ->
++            val result = NpuProbe.run(context, LosslessScalingHelper.isInstalled())
++            MessageDialogFragment.newInstance(
++                titleString = result.title,
++                descriptionString = result.html
++            )
++        }.show(parentFragmentManager, ProgressDialogFragment.TAG)
++    }
++
+     private fun confirmRemoval() {
+         MessageDialogFragment.newInstance(
+             requireActivity(),
+diff --git a/src/android/app/src/main/java/org/yuzu/yuzu_emu/utils/NpuProbe.kt b/src/android/app/src/main/java/org/yuzu/yuzu_emu/utils/NpuProbe.kt
+new file mode 100644
+index 000000000..6a565d7ad
+--- /dev/null
++++ b/src/android/app/src/main/java/org/yuzu/yuzu_emu/utils/NpuProbe.kt
+@@ -0,0 +1,133 @@
++// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++package org.yuzu.yuzu_emu.utils
++
++import android.content.Context
++import android.os.Build
++import android.text.TextUtils
++import java.io.File
++import java.io.IOException
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.StateFlow
++import kotlinx.coroutines.flow.asStateFlow
++import org.yuzu.yuzu_emu.R
++
++/**
++ * Whether this phone lets Eden run lsfg-hexagon's motion estimation on its NPU, and how fast it is.
++ * The library that runs on the NPU ships as an asset, because the NPU's loader reads it as a plain file.
++ */
++object NpuProbe {
++    private const val STATE_OK = 0
++    private const val STATE_NO_TRANSPORT = 1
++    private const val STATE_NO_DSP = 2
++    private const val STATE_NO_DSP_LIBRARY = 3
++    private const val STATE_DSP_UNSUITABLE = 4
++    private const val STATE_FAILED = 5
++
++    private const val DSP_LIBRARY = "libthorflow_skel.so"
++    private const val DSP_ASSET = "lsfg-npu/$DSP_LIBRARY"
++
++    private val FLOW_SIZES = listOf(1280 to 720, 1920 to 1080)
++    private val FRAME_TIME = Regex("whole frame in one call, mean ([0-9.]+) ms")
++
++    class Result(val title: String, val html: String)
++
++    private val _statusText = MutableStateFlow("")
++    val statusText: StateFlow<String> = _statusText.asStateFlow()
++
++    /** Takes from a tenth of a second to a few seconds: never on the main thread. */
++    @Synchronized
++    fun run(context: Context, dllInstalled: Boolean): Result {
++        val dspDir = File(context.filesDir, "lsfg-npu/dsp")
++        val paramsDir = File(context.filesDir, "lsfg-npu/params")
++        val answer = arrayOfNulls<String>(2)
++
++        val state = try {
++            installLibrary(context, dspDir)
++            nativeProbe(dspDir.path, answer)
++        } catch (e: IOException) {
++            answer[0] = e.toString()
++            STATE_FAILED
++        }
++
++        val (titleId, meaningId) = when (state) {
++            STATE_OK -> R.string.npu_result_ok to R.string.npu_result_ok_description
++            STATE_NO_TRANSPORT ->
++                R.string.npu_result_no_library to R.string.npu_result_no_library_description
++            STATE_NO_DSP -> R.string.npu_result_refused to R.string.npu_result_refused_description
++            STATE_NO_DSP_LIBRARY ->
++                R.string.npu_result_not_loaded to R.string.npu_result_not_loaded_description
++            STATE_DSP_UNSUITABLE ->
++                R.string.npu_result_unsuitable to R.string.npu_result_unsuitable_description
++            else -> R.string.npu_result_failed to R.string.npu_result_failed_description
++        }
++
++        val code = answer[1]?.toLongOrNull() ?: 0L
++        val lines = mutableListOf(
++            context.getString(meaningId),
++            context.getString(R.string.npu_detail_reason, answer[0].orEmpty()),
++            context.getString(R.string.npu_detail_code, "$state / 0x${code.toString(16)}"),
++            context.getString(R.string.npu_detail_phone, phone())
++        )
++        if (state == STATE_OK) {
++            if (dllInstalled) {
++                FLOW_SIZES.forEach { (width, height) ->
++                    lines += measure(context, dspDir, paramsDir, width, height)
++                }
++            } else {
++                lines += context.getString(R.string.npu_speed_needs_dll)
++            }
++        }
++
++        val title = context.getString(titleId)
++        lines.forEach { Log.info("[NpuProbe] $it") }
++        _statusText.value = title
++        return Result(title, lines.joinToString("<br><br>") { TextUtils.htmlEncode(it) })
++    }
++
++    private fun measure(
++        context: Context,
++        dspDir: File,
++        paramsDir: File,
++        width: Int,
++        height: Int
++    ): String {
++        val size = "${width}x$height"
++        paramsDir.mkdirs()
++        val report = nativeMeasure(dspDir.path, paramsDir.path, width, height).trim()
++        Log.info("[NpuProbe] $size: $report")
++
++        val time = FRAME_TIME.find(report)?.groupValues?.get(1)
++        return if (time != null && report.contains("self-test $size: ok")) {
++            context.getString(R.string.npu_speed_result, size, time)
++        } else {
++            context.getString(R.string.npu_speed_failed, size, report.lines().last())
++        }
++    }
++
++    private fun installLibrary(context: Context, dspDir: File) {
++        dspDir.mkdirs()
++        val staged = File(dspDir, "$DSP_LIBRARY.staged")
++        context.assets.open(DSP_ASSET).use { input ->
++            staged.outputStream().use { input.copyTo(it) }
++        }
++        if (!staged.renameTo(File(dspDir, DSP_LIBRARY))) {
++            throw IOException("could not write $DSP_LIBRARY")
++        }
++    }
++
++    private fun phone(): String {
++        val soc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) " (${Build.SOC_MODEL})" else ""
++        return "${Build.MODEL}$soc, Android ${Build.VERSION.RELEASE}"
++    }
++
++    private external fun nativeProbe(dspDir: String, answer: Array<String?>): Int
++
++    private external fun nativeMeasure(
++        dspDir: String,
++        paramsDir: String,
++        width: Int,
++        height: Int
++    ): String
++}
+diff --git a/src/android/app/src/main/jni/CMakeLists.txt b/src/android/app/src/main/jni/CMakeLists.txt
+index 01773b9fa..3c2fc3df3 100644
+--- a/src/android/app/src/main/jni/CMakeLists.txt
++++ b/src/android/app/src/main/jni/CMakeLists.txt
+@@ -24,6 +24,7 @@ add_library(yuzu-android SHARED
+     android_config.h
+     native_input.cpp
+     native_post_processing.cpp
++    native_npu.cpp
+ )
+ 
+ set_property(TARGET yuzu-android PROPERTY IMPORTED_LOCATION ${FFmpeg_LIBRARY_DIR})
+@@ -38,6 +39,9 @@ if (ARCHITECTURE_arm64)
+ endif()
+ 
+ target_link_libraries(yuzu-android PRIVATE ${FFmpeg_LIBRARIES} OpenSSL::SSL jacinth::jacinth)
++if (ENABLE_LSFG)
++    target_link_libraries(yuzu-android PRIVATE lsfg_npu lsfg_dxbc)
++endif()
+ if (ENABLE_UPDATE_CHECKER)
+     target_compile_definitions(yuzu-android PUBLIC ENABLE_UPDATE_CHECKER)
+ endif()
+diff --git a/src/android/app/src/main/jni/native_npu.cpp b/src/android/app/src/main/jni/native_npu.cpp
+new file mode 100644
+index 000000000..aa6b979d0
+--- /dev/null
++++ b/src/android/app/src/main/jni/native_npu.cpp
+@@ -0,0 +1,82 @@
++// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++// Whether this app can use the phone's Hexagon NPU, through lsfg-hexagon (GPL-3.0-or-later).
++// These calls can take seconds: never on the UI thread.
++
++#include <array>
++#include <string>
++
++#include <jni.h>
++
++#include "common/android/android_common.h"
++
++#ifdef HAS_LSFG
++// (its headers do not all declare their C linkage)
++extern "C" {
++#include <lsfg_npu_local.h>
++}
++
++#include "common/fs/path_util.h"
++#include "video_core/frame_gen/lossless_dll.h"
++#endif
++
++extern "C" {
++
++// Opens and closes an NPU session. Fills out with the reason and the failing step's code, and returns the
++// lsfg_npu_local_state (0: the NPU can be used).
++JNIEXPORT jint JNICALL Java_org_yuzu_yuzu_1emu_utils_NpuProbe_nativeProbe(JNIEnv* env, jobject obj,
++                                                                          jstring jdsp_dir,
++                                                                          jobjectArray jout) {
++#ifdef HAS_LSFG
++    const std::string dsp_dir = Common::Android::GetJString(env, jdsp_dir);
++
++    lsfg_npu_local_config config;
++    lsfg_npu_local_config_init(&config);
++    config.dsp_dir = dsp_dir.c_str();
++
++    lsfg_npu_local_status status{};
++    const int state = lsfg_npu_local_probe(&config, &status);
++    env->SetObjectArrayElement(jout, 0,
++                               Common::Android::ToJString(env, std::string_view{status.reason}));
++    env->SetObjectArrayElement(
++        jout, 1,
++        Common::Android::ToJString(env, std::to_string(static_cast<unsigned>(status.rc))));
++    return state;
++#else
++    return 1;
++#endif
++}
++
++// Runs the motion estimation on the NPU with a moving pattern. Needs the installed Lossless.dll. Returns
++// the engine's own report, or why it could not start.
++JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_utils_NpuProbe_nativeMeasure(
++    JNIEnv* env, jobject obj, jstring jdsp_dir, jstring jparams_dir, jint width, jint height) {
++#ifdef HAS_LSFG
++    const std::string dsp_dir = Common::Android::GetJString(env, jdsp_dir);
++    const std::string params_dir = Common::Android::GetJString(env, jparams_dir);
++    const std::string dll_path =
++        Common::FS::PathToUTF8String(VideoCore::FrameGen::GetLosslessDllPath());
++
++    lsfg_npu_local_config config;
++    lsfg_npu_local_config_init(&config);
++    config.dsp_dir = dsp_dir.c_str();
++    config.params_dir = params_dir.c_str();
++    config.dll_path = dll_path.c_str();
++
++    std::array<char, 256> why{};
++    if (lsfg_npu_local_check_dll(&config, why.data(), why.size()) == 0) {
++        return Common::Android::ToJString(env, std::string_view{why.data()});
++    }
++
++    constexpr int FRAMES = 90;
++    std::array<char, 4096> report{};
++    lsfg_npu_local_selftest(&config, static_cast<uint32_t>(width), static_cast<uint32_t>(height),
++                            FRAMES, LSFG_NPU_PLAN_FULL, 2, report.data(), report.size());
++    return Common::Android::ToJString(env, std::string_view{report.data()});
++#else
++    return Common::Android::ToJString(env, std::string_view{});
++#endif
++}
++
++} // extern "C"
+diff --git a/src/android/app/src/main/res/values-it/strings.xml b/src/android/app/src/main/res/values-it/strings.xml
+index 8747f889e..218596061 100644
+--- a/src/android/app/src/main/res/values-it/strings.xml
++++ b/src/android/app/src/main/res/values-it/strings.xml
+@@ -864,4 +864,29 @@
+     <!-- Licenses screen strings -->
+     <string name="licenses">Licenze</string>
+     <string name="license_fidelityfx_fsr_description">Upscaling di alta qualità da parte di AMD</string>
+-    </resources>
++
++    <!-- NPU test -->
++    <string name="npu_test">Prova la NPU</string>
++    <string name="npu_test_description">Controlla se Eden può usare la NPU di questo telefono per la generazione dei frame. Funziona senza Lossless.dll; se c\'è, misura anche la velocità.</string>
++    <string name="npu_test_running">Prova della NPU in corso…</string>
++    <string name="npu_test_locked_description">Non si può provare la NPU mentre un gioco è aperto.</string>
++    <string name="npu_result_ok">NPU: utilizzabile</string>
++    <string name="npu_result_ok_description">Eden riesce ad aprire la NPU di questo telefono. Si può provare a spostarci il calcolo del movimento della generazione dei frame.</string>
++    <string name="npu_result_no_library">NPU: libreria bloccata</string>
++    <string name="npu_result_no_library_description">Questo telefono non lascia caricare a Eden la libreria NPU di Qualcomm. La generazione dei frame resta sulla GPU.</string>
++    <string name="npu_result_refused">NPU: sessione rifiutata</string>
++    <string name="npu_result_refused_description">La libreria si carica, ma il sistema non lascia a Eden aprire una sessione sulla NPU. La generazione dei frame resta sulla GPU.</string>
++    <string name="npu_result_not_loaded">NPU: programma non caricato</string>
++    <string name="npu_result_not_loaded_description">La NPU risponde, ma non ha caricato il programma della generazione dei frame. Forse si può correggere: manda il codice qui sotto.</string>
++    <string name="npu_result_unsuitable">NPU: non adatta</string>
++    <string name="npu_result_unsuitable_description">Eden riesce ad aprire la NPU, ma manca l\'unità vettoriale o la memoria veloce che serve al programma.</string>
++    <string name="npu_result_failed">NPU: altro errore</string>
++    <string name="npu_result_failed_description">La prova non è finita. Chiudi Eden, riaprilo e riprova; se succede ancora, manda il codice qui sotto.</string>
++    <string name="npu_detail_reason">Motivo: %1$s</string>
++    <string name="npu_detail_code">Codice: %1$s</string>
++    <string name="npu_detail_phone">Telefono: %1$s</string>
++    <string name="npu_speed_needs_dll">Velocità: non misurata. Installa Lossless.dll e ripeti la prova per misurarla.</string>
++    <string name="npu_speed_result">Velocità a %1$s: %2$s ms per frame del gioco</string>
++    <string name="npu_speed_failed">Velocità a %1$s: non misurata (%2$s)</string>
++
++</resources>
+diff --git a/src/android/app/src/main/res/values/strings.xml b/src/android/app/src/main/res/values/strings.xml
+index 9a2aeb0b2..8f2710a3d 100644
+--- a/src/android/app/src/main/res/values/strings.xml
++++ b/src/android/app/src/main/res/values/strings.xml
+@@ -1942,4 +1942,28 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+     <string name="add_folders">Add Folder</string>
+     <string name="percent">%1$d%%</string>
+ 
++    <!-- NPU test -->
++    <string name="npu_test">Test the NPU</string>
++    <string name="npu_test_description">Check whether Eden can use this phone\'s NPU for frame generation. Works without Lossless.dll; with it, it also measures the speed.</string>
++    <string name="npu_test_running">Testing the NPU…</string>
++    <string name="npu_test_locked_description">The NPU cannot be tested while a game is running.</string>
++    <string name="npu_result_ok">NPU: usable</string>
++    <string name="npu_result_ok_description">Eden can open the NPU on this phone. Moving the frame generation\'s motion estimation to it can be tried.</string>
++    <string name="npu_result_no_library">NPU: library blocked</string>
++    <string name="npu_result_no_library_description">This phone does not let Eden load Qualcomm\'s NPU library. Frame generation stays on the GPU.</string>
++    <string name="npu_result_refused">NPU: session refused</string>
++    <string name="npu_result_refused_description">The library loads, but the system does not let Eden start a session on the NPU. Frame generation stays on the GPU.</string>
++    <string name="npu_result_not_loaded">NPU: program not loaded</string>
++    <string name="npu_result_not_loaded_description">The NPU answers, but it did not load the frame generation program. This may be fixable: send the code below.</string>
++    <string name="npu_result_unsuitable">NPU: not suitable</string>
++    <string name="npu_result_unsuitable_description">Eden can open the NPU, but it lacks the vector unit or the fast memory that the program needs.</string>
++    <string name="npu_result_failed">NPU: other error</string>
++    <string name="npu_result_failed_description">The test did not finish. Close Eden, open it again and retry; if it happens again, send the code below.</string>
++    <string name="npu_detail_reason">Reason: %1$s</string>
++    <string name="npu_detail_code">Code: %1$s</string>
++    <string name="npu_detail_phone">Phone: %1$s</string>
++    <string name="npu_speed_needs_dll">Speed: not measured. Install Lossless.dll and run the test again to measure it.</string>
++    <string name="npu_speed_result">Speed at %1$s: %2$s ms per game frame</string>
++    <string name="npu_speed_failed">Speed at %1$s: not measured (%2$s)</string>
++
+ </resources>
+-- 
+2.43.0
+

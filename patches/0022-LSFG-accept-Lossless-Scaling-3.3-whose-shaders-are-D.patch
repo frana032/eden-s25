@@ -1,0 +1,204 @@
+From 5b4dd9fdf6b9a51a36700fae665948cb73f32057 Mon Sep 17 00:00:00 2001
+From: Eden S25 <ci@localhost>
+Date: Wed, 23 Dec 2026 15:11:09 +0000
+Subject: [PATCH 22/24] LSFG: accept Lossless Scaling 3.3, whose shaders are
+ D3D11 bytecode only
+
+Lossless Scaling 3.3 dropped the SPIR-V twins (id + 49) that the loader wants, so it refused the DLL as
+"missing shaders". When they are not there, the same 25 shaders are translated with DXVK's DXBC translator,
+as Droid Deck does (PR #4599), and their bindings numbered in the same order.
+
+The translator and Droid Deck's wrapper are not in this patch: npu/fetch-sources.sh takes them, and the app
+side of lsfg-hexagon for the next patch, from a pinned commit.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ externals/CMakeLists.txt                    |  5 +++
+ externals/lsfg-npu/CMakeLists.txt           | 36 +++++++++++++++++++++
+ src/video_core/CMakeLists.txt               |  1 +
+ src/video_core/frame_gen/lossless_dll.cpp   | 19 ++++++++---
+ src/video_core/frame_gen/lsfg_translate.cpp | 25 ++++++++++++++
+ src/video_core/frame_gen/lsfg_translate.h   |  5 +++
+ 6 files changed, 87 insertions(+), 4 deletions(-)
+ create mode 100644 externals/lsfg-npu/CMakeLists.txt
+
+diff --git a/externals/CMakeLists.txt b/externals/CMakeLists.txt
+index 4fee51d14..763462648 100644
+--- a/externals/CMakeLists.txt
++++ b/externals/CMakeLists.txt
+@@ -449,3 +449,8 @@ if (APPLE)
+         set(MOLTENVK_LIBRARY "${moltenvk_SOURCE_DIR}/MoltenVK/dylib/macOS/libMoltenVK.dylib" CACHE STRING "" FORCE)
+     endif()
+ endif()
++
++# Lossless Scaling 3.3 shaders and the NPU engine (the sources come from npu/fetch-sources.sh)
++if (ENABLE_LSFG)
++    add_subdirectory(lsfg-npu)
++endif()
+diff --git a/externals/lsfg-npu/CMakeLists.txt b/externals/lsfg-npu/CMakeLists.txt
+new file mode 100644
+index 000000000..4a686dd35
+--- /dev/null
++++ b/externals/lsfg-npu/CMakeLists.txt
+@@ -0,0 +1,36 @@
++# SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
++# SPDX-License-Identifier: GPL-3.0-or-later
++
++# upstream/ is not in this tree: npu/fetch-sources.sh of the eden-s25 repository fills it from pinned commits.
++#   dxbc/              DXVK's DXBC translator (zlib), as vendored by Droid Deck
++#   lsfg_dxbc.*        Droid Deck's wrapper around it (GPL-3.0-or-later)
++#   npu/               the app side of lsfg-hexagon with Droid Deck's DXBC support (GPL-3.0-or-later)
++
++set(LSFG_NPU_UPSTREAM "${CMAKE_CURRENT_SOURCE_DIR}/upstream")
++if (NOT EXISTS "${LSFG_NPU_UPSTREAM}/lsfg_dxbc.cpp")
++    message(FATAL_ERROR "externals/lsfg-npu/upstream is empty: run npu/fetch-sources.sh first")
++endif()
++
++add_subdirectory("${LSFG_NPU_UPSTREAM}/dxbc" dxbc)
++target_compile_options(dxbc PRIVATE -w)
++
++add_library(lsfg_dxbc STATIC "${LSFG_NPU_UPSTREAM}/lsfg_dxbc.cpp")
++target_include_directories(lsfg_dxbc SYSTEM PUBLIC "${LSFG_NPU_UPSTREAM}/wrapper")
++target_link_libraries(lsfg_dxbc PRIVATE dxbc)
++target_compile_options(lsfg_dxbc PRIVATE -w)
++
++add_library(lsfg_npu STATIC
++    "${LSFG_NPU_UPSTREAM}/npu/lsfg_npu_client.c"
++    "${LSFG_NPU_UPSTREAM}/npu/lsfg_npu_engine.c"
++    "${LSFG_NPU_UPSTREAM}/npu/lsfg_npu_local.c"
++    "${LSFG_NPU_UPSTREAM}/npu/lsfg_npu_params_fit.c"
++    "${LSFG_NPU_UPSTREAM}/npu/lsfg_npu_params_model.c"
++    "${LSFG_NPU_UPSTREAM}/npu/lsfg_npu_params_pack.c"
++    "${LSFG_NPU_UPSTREAM}/npu/lsfg_npu_params_spv.c"
++    "${LSFG_NPU_UPSTREAM}/npu/lsfg_npu_pipe.c"
++    "${LSFG_NPU_UPSTREAM}/npu/lsfg_npu_rpc.c"
++)
++target_include_directories(lsfg_npu SYSTEM PUBLIC "${LSFG_NPU_UPSTREAM}/npu")
++# The parameters are defined bit for bit by IEEE arithmetic: no fused multiply-add
++target_compile_options(lsfg_npu PRIVATE -std=gnu11 -ffp-contract=off -w)
++target_link_libraries(lsfg_npu PRIVATE lsfg_dxbc)
+diff --git a/src/video_core/CMakeLists.txt b/src/video_core/CMakeLists.txt
+index 867b4875a..e3cb2df91 100644
+--- a/src/video_core/CMakeLists.txt
++++ b/src/video_core/CMakeLists.txt
+@@ -302,6 +302,7 @@ if (ENABLE_LSFG)
+         renderer_vulkan/present/lsfg_shaders.cpp
+         renderer_vulkan/present/lsfg_shaders.h
+     )
++    target_link_libraries(video_core PRIVATE lsfg_dxbc)
+     target_compile_definitions(video_core PUBLIC HAS_LSFG)
+ endif()
+ 
+diff --git a/src/video_core/frame_gen/lossless_dll.cpp b/src/video_core/frame_gen/lossless_dll.cpp
+index 6be1e5530..dd883b536 100644
+--- a/src/video_core/frame_gen/lossless_dll.cpp
++++ b/src/video_core/frame_gen/lossless_dll.cpp
+@@ -45,7 +45,7 @@ constexpr u32 PERFORMANCE_SHADER_ID_FIRST = 280;
+ constexpr u32 PERFORMANCE_SHADER_ID_LAST = 302;
+ 
+ constexpr u32 CACHE_MAGIC = 0x4746534C;
+-constexpr u32 CACHE_VERSION = 3;
++constexpr u32 CACHE_VERSION = 4;
+ 
+ struct CacheHeader {
+     u32 magic;
+@@ -284,15 +284,26 @@ template <typename Map>
+     });
+ }
+ 
++// Lossless Scaling 3.3 and later ship these shaders as D3D11 bytecode only.
++template <typename Map>
++[[nodiscard]] bool HasDxbcShaders(const Map& resources) {
++    return std::ranges::all_of(PerformanceShaderIds(), [&](u32 id) {
++        const auto hit = resources.find(id);
++        return hit != resources.end() && IsDxbcModule(hit->second);
++    });
++}
++
+ [[nodiscard]] LosslessStatus TranslateAll(const ResourceSpans& resources,
+                                           ShaderModules& out_modules) {
+     out_modules.clear();
++    const bool native = HasNativeShaders(resources);
+     for (const u32 id : PerformanceShaderIds()) {
+-        const auto hit = resources.find(id + PerformanceShader::NATIVE_FP16_OFFSET);
++        const auto hit = resources.find(native ? id + PerformanceShader::NATIVE_FP16_OFFSET : id);
+         if (hit == resources.end()) {
+             return LosslessStatus::MissingShaders;
+         }
+-        std::vector<u32> adopted = AdoptSpirvModule(hit->second);
++        std::vector<u32> adopted =
++            native ? AdoptSpirvModule(hit->second) : TranslateDxbcModule(hit->second);
+         if (adopted.empty()) {
+             return LosslessStatus::TranslationFailed;
+         }
+@@ -409,7 +420,7 @@ template <typename Map>
+         return LosslessStatus::MissingShaders;
+     }
+ 
+-    if (!HasNativeShaders(out_resources)) {
++    if (!HasNativeShaders(out_resources) && !HasDxbcShaders(out_resources)) {
+         return LosslessStatus::MissingShaders;
+     }
+     return LosslessStatus::Ok;
+diff --git a/src/video_core/frame_gen/lsfg_translate.cpp b/src/video_core/frame_gen/lsfg_translate.cpp
+index 4063465d9..09b86d67e 100644
+--- a/src/video_core/frame_gen/lsfg_translate.cpp
++++ b/src/video_core/frame_gen/lsfg_translate.cpp
+@@ -2,10 +2,14 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstring>
++#include <limits>
+ #include <map>
+ #include <tuple>
+ 
++#include <lsfg_dxbc.h>
++
+ #include "video_core/frame_gen/lsfg_translate.h"
+ 
+ namespace VideoCore::FrameGen {
+@@ -90,4 +94,25 @@ std::vector<u32> AdoptSpirvModule(std::span<const u8> blob) {
+     return words;
+ }
+ 
++bool IsDxbcModule(std::span<const u8> blob) {
++    constexpr std::array<u8, 4> DXBC_MAGIC{'D', 'X', 'B', 'C'};
++    constexpr size_t DXBC_HEADER_SIZE = 32;
++    return blob.size() > DXBC_HEADER_SIZE &&
++           std::memcmp(blob.data(), DXBC_MAGIC.data(), DXBC_MAGIC.size()) == 0;
++}
++
++std::vector<u32> TranslateDxbcModule(std::span<const u8> blob) {
++    if (!IsDxbcModule(blob) || blob.size() > std::numeric_limits<u32>::max()) {
++        return {};
++    }
++
++    std::vector<u32> words;
++    if (!lsfg::translateDxbc(blob.data(), static_cast<u32>(blob.size()), words, true)) {
++        return {};
++    }
++
++    RenumberBindingsInOrder(words);
++    return words;
++}
++
+ } // namespace VideoCore::FrameGen
+diff --git a/src/video_core/frame_gen/lsfg_translate.h b/src/video_core/frame_gen/lsfg_translate.h
+index 5d21128c3..aa4dab7b2 100644
+--- a/src/video_core/frame_gen/lsfg_translate.h
++++ b/src/video_core/frame_gen/lsfg_translate.h
+@@ -14,4 +14,9 @@ namespace VideoCore::FrameGen {
+ 
+ [[nodiscard]] std::vector<u32> AdoptSpirvModule(std::span<const u8> blob);
+ 
++[[nodiscard]] bool IsDxbcModule(std::span<const u8> blob);
++
++// D3D11 bytecode to SPIR-V with DXVK's translator. The bindings are numbered as AdoptSpirvModule does.
++[[nodiscard]] std::vector<u32> TranslateDxbcModule(std::span<const u8> blob);
++
+ } // namespace VideoCore::FrameGen
+-- 
+2.43.0
+
