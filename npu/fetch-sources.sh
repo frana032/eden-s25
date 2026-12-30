@@ -7,7 +7,7 @@ EDEN=$(cd "$1" && pwd)
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 # Droid Deck: DXVK's DXBC translator, its wrapper, and the app side of lsfg-hexagon with DXBC support
-DD_REPO=https://github.com/Droid-Deck/DroidDeck
+DD_REPO=https://gitlab.com/droiddeck/DroidDeck.git  # moved here from GitHub at the end of December 2026; same commits
 DD_COMMIT=3fcbe6862b6cc5c2919ee2f3b1f91ecb697163bb
 # lsfg-hexagon: the program that runs on the NPU. npu/libthorflow_skel.so is its build_dsp.sh with Ubuntu 24.04's
 # clang-18 and lld-18, bit for bit the library that Droid Deck pins

@@ -1,6 +1,6 @@
 # Eden nightly + Lemon + patch mie, solo per Adreno 830 (S25, Turnip)
 
-Base: Eden master (mirror) e6bedeeef9, 11 dicembre 2026 (anche per la r7 e la r10).
+Base: Eden master (mirror) e6bedeeef9, 11 dicembre 2026 (anche per la r7, la r10 e la r11).
 Lemon (Ghael-V/Lemon-Project, v1.7.1) è un fork Android di Eden staccato a metà settembre 2026: ho confrontato le sue modifiche lato emulatore con Eden nightly e portato quelle che servono all'830.
 Licenza: Eden e Lemon sono entrambi GPL-3.0-or-later.
 
@@ -69,6 +69,20 @@ Tre patch, base sempre e6bedeeef9. Niente di nuovo da Eden o Lemon.
 - **0024 Movimento sulla NPU**: opzione spenta di base. La GPU prepara i 7 livelli e disegna i frame, la NPU (lsfg-hexagon) calcola il movimento tra i due. La risposta arriva mentre si disegna il frame dopo, quindi tutto si vede un frame di gioco più tardi. Se la NPU non si apre, è in ritardo o dà errore, torna la GPU; dopo tre errori la NPU resta ferma fino al riavvio del gioco. LSFG 4 non ha una versione per la NPU, quindi resta LSFG 3.1.
 
 Guadagno atteso: su AYN Thor (8 Gen 2) Droid Deck ha misurato la GPU a 3,3 ms per frame invece di 5,8 a x2. Sull'S25 non misurato, consumo compreso.
+
+## Round del 30 dicembre: r11, correzioni di Lemon 2.2.0 e di Eden
+
+Sette patch piccole, base sempre e6bedeeef9.
+
+- **0025 Attesa degli eventi GPU** (Lemon 35c7ede89): chi segnala l'evento sveglia il gioco un attimo prima di liberarlo; se il gioco si rimetteva in attesa in quell'attimo riceveva "occupato" e scriveva sopra comandi non ancora letti. Ora aspetta la fine del segnale. Controllato: chi segnala non prende mai il lock tenuto da chi aspetta, quindi niente stallo. Rischio basso.
+- **0026 Copie DMA con remap** (Lemon 008456cd4): lunghezze in elementi trattate come byte. Lemon: Galaxy 2 da 30 a 60 fps su Adreno 830. Nota: `IsIdentity` usa `GetComponent`, che in Eden legge i campi a passi di 3 bit mentre stanno a passi di 4; quindi solo gli elementi a una componente restano sulla GPU, gli altri (2x4, 4x4, 4x1) passano sempre dalla CPU. È lo stesso comportamento della Lemon 2.2.0 pubblicata, tenuto apposta: dati giusti, ma un gioco che ne fa molte per frame può rallentare. Prima quelle copie erano veloci e sbagliate. Se un gioco perde fps solo con la r11, il primo punto da guardare è questo. Rischio basso-medio.
+- **0027 Buffer di staging grandi** (Lemon e8f99ac4a): sopra 256 MiB si arrotonda a 1 MiB, non alla potenza di due. Rischio basso.
+- **0028 Superficie dopo il caricamento** (Lemon d420dacea): solo Android. Rischio basso.
+- **0029 LoadOpenContext** (Eden #5068), **0030 blit 2D su CPU** (Eden #5029), **0031 versione degli amiibo** (Eden #5024). Senza i loro test, che l'app non compila. Rischio basso.
+
+Controllato prima della build: tutti i file C++ comuni toccati compilano con clang 20 su Linux; i test di Eden per il blit 2D passano. Il file Android della 0028 è solo riletto.
+
+Droid Deck ha lasciato GitHub a fine dicembre: `npu/fetch-sources.sh` prende lo stesso commit fissato da GitLab, il nuovo indirizzo ufficiale.
 
 ## Da Lemon scartato
 

@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ghael-V <ghael_v@outlook.es>
+Date: Mon, 28 Dec 2026 17:38:22 +0100
+Subject: [PATCH 25/31] nvhost: a game waiting again right after waking up
+ really waits
+
+The thread that signals the event wakes the game first and marks the event as free afterwards. A game that waited again in between was told the event was busy (BadParameter), took the wait as over and wrote its next commands over the ones the GPU had not read yet. Super Mario Galaxy hit it several times per run and froze on the title screen in about one of every three launches, with "Unimplemented engine" and macro errors in the log.
+
+The wait now lets the signal finish. Same when the event is freed or cancelled.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+(cherry picked from Lemon commit 35c7ede89)
+---
+ src/core/hle/service/nvdrv/devices/nvhost_ctrl.cpp |  3 +++
+ src/core/hle/service/nvdrv/devices/nvhost_ctrl.h   | 10 ++++++++++
+ 2 files changed, 13 insertions(+)
+
+diff --git a/src/core/hle/service/nvdrv/devices/nvhost_ctrl.cpp b/src/core/hle/service/nvdrv/devices/nvhost_ctrl.cpp
+index a3305cbe2..3e8508ed3 100644
+--- a/src/core/hle/service/nvdrv/devices/nvhost_ctrl.cpp
++++ b/src/core/hle/service/nvdrv/devices/nvhost_ctrl.cpp
+@@ -176,6 +176,7 @@ NvResult nvhost_ctrl::IocCtrlEventWait(IocCtrlEventWaitParams& params, bool is_a
+         return NvResult::BadParameter;
+     }
+ 
++    event.WaitWhileSignalling();
+     if (event.IsBeingUsed()) {
+         return NvResult::BadParameter;
+     }
+@@ -221,6 +222,7 @@ NvResult nvhost_ctrl::FreeEvent(u32 slot) {
+         return NvResult::Success;
+     }
+ 
++    event.WaitWhileSignalling();
+     if (event.IsBeingUsed()) {
+         return NvResult::Busy;
+     }
+@@ -283,6 +285,7 @@ NvResult nvhost_ctrl::IocCtrlClearEventWait(IocCtrlEventClearParams& params) {
+     auto lock = NvEventsLock();
+ 
+     auto& event = events[event_id];
++    event.WaitWhileSignalling();
+     if (event.status.exchange(EventState::Cancelling, std::memory_order_acq_rel) ==
+         EventState::Waiting) {
+         auto& host1x_syncpoint_manager = system.Host1x().GetSyncpointManager();
+diff --git a/src/core/hle/service/nvdrv/devices/nvhost_ctrl.h b/src/core/hle/service/nvdrv/devices/nvhost_ctrl.h
+index 403f1a746..9fc28b8b5 100644
+--- a/src/core/hle/service/nvdrv/devices/nvhost_ctrl.h
++++ b/src/core/hle/service/nvdrv/devices/nvhost_ctrl.h
+@@ -6,6 +6,7 @@
+ 
+ #include <array>
+ #include <vector>
++#include <thread>
+ #include "common/bit_field.h"
+ #include "common/common_types.h"
+ #include "core/hle/service/nvdrv/devices/nvdevice.h"
+@@ -85,6 +86,15 @@ private:
+                    current_status == EventState::Cancelling ||
+                    current_status == EventState::Signalling;
+         }
++
++        /// The game wakes up a moment before the GPU side is done with the event. If it waits
++        /// again right away it must not be told that the event is busy: it would go on without
++        /// waiting and write over commands the GPU has yet to read.
++        void WaitWhileSignalling() const {
++            while (status.load(std::memory_order_acquire) == EventState::Signalling) {
++                std::this_thread::yield();
++            }
++        }
+     };
+ 
+     std::unique_lock<std::mutex> NvEventsLock();
+-- 
+2.43.0
+

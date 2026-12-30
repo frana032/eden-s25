@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ghael-V <ghael_v@outlook.es>
+Date: Tue, 29 Dec 2026 22:11:11 +0100
+Subject: [PATCH 28/31] Take the surface again once the game has loaded
+
+A change of the surface while the game loads is ignored, because emulation does not count
+as running yet. If the display turned in that moment, the picture kept the portrait layout
+and was squashed into a strip.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+(cherry picked from Lemon commit d420dacea)
+---
+ src/android/app/src/main/jni/native.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/android/app/src/main/jni/native.cpp b/src/android/app/src/main/jni/native.cpp
+index 346988e2e..ddaf9f6c5 100644
+--- a/src/android/app/src/main/jni/native.cpp
++++ b/src/android/app/src/main/jni/native.cpp
+@@ -413,6 +413,11 @@ void EmulationSession::RunEmulation() {
+     {
+         std::scoped_lock lock(m_mutex);
+         m_is_running = true;
++        // A change of the surface while the game was loading was ignored: the display may have
++        // turned since the window was made, and the picture would keep the shape of the old one.
++        if (m_native_window) {
++            m_window->OnSurfaceChanged(m_native_window);
++        }
+     }
+ 
+     // Load the disk shader cache.
+-- 
+2.43.0
+

@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John <john@eden-emu.dev>
+Date: Tue, 29 Dec 2026 02:25:22 +0100
+Subject: [PATCH 31/31] Keep the amiibo version when decrypting (#5024)
+
+An amiibo with a version other than 0 failed to load with `hmac_data doesn't match`.
+
+**Cause:** each amiibo has a version number, and the data signature covers it. When Eden decrypts or encrypts an amiibo, it copies the unencrypted fields one by one but left this one out, so it became 0. Any amiibo with another version failed the check, and saving one lost its version.
+
+**Fix:** copy `amiibo_version` with the other fields.
+
+**Tested**
+- New unit test with made-up keys that saves and loads versions 0 to 3. Without the fix only version 0 loads, with it all four do.
+- The test was built and run on my test branch, not on master itself. The change is the same.
+
+**Not tested:** a real dump with a version other than 0.
+
+This is not the fix for the amiibo report on Discord. That dump has version 0 and fails because of another bug: `key_retail.bin` is read wrong since #3151.
+
+Written with AI help (Claude).
+
+Reviewed-on: https://git.eden-emu.dev/eden-emu/eden/pulls/5024
+Reviewed-by: MaranBr <maranbr@eden-emu.dev>
+
+(cherry picked from Eden commit 276b9eff703cb03192d2f8a6076aab7a4dec516f without its unit test, which this app build does not compile)
+---
+ src/core/hle/service/nfc/common/amiibo_crypto.cpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/core/hle/service/nfc/common/amiibo_crypto.cpp b/src/core/hle/service/nfc/common/amiibo_crypto.cpp
+index bca1ce0cb..ad4f6c201 100644
+--- a/src/core/hle/service/nfc/common/amiibo_crypto.cpp
++++ b/src/core/hle/service/nfc/common/amiibo_crypto.cpp
+@@ -269,6 +269,7 @@ void Cipher(const DerivedKeys& keys, const NTAG215File& in_data, NTAG215File& ou
+ 
+     out_data.constant_value = in_data.constant_value;
+     out_data.write_counter = in_data.write_counter;
++    out_data.amiibo_version = in_data.amiibo_version;
+ 
+     out_data.model_info = in_data.model_info;
+     out_data.keygen_salt = in_data.keygen_salt;
+-- 
+2.43.0
+

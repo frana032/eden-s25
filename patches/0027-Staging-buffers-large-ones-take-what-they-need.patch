@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ghael-V <ghael_v@outlook.es>
+Date: Mon, 28 Dec 2026 15:24:58 +0100
+Subject: [PATCH 27/31] Staging buffers: large ones take what they need
+
+Requests over the stream buffer's size are rounded to 1 MiB instead of the next
+power of two, and finished large uploads are freed before making another one.
+Idea from Eden 79edc3e6f3 (a 650 MB upload took 1 GB).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+(cherry picked from Lemon commit e8f99ac4a)
+---
+ .../vk_staging_buffer_pool.cpp                | 21 ++++++++++++++++---
+ .../renderer_vulkan/vk_staging_buffer_pool.h  |  4 ++++
+ 2 files changed, 22 insertions(+), 3 deletions(-)
+
+diff --git a/src/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp b/src/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+index f4e8a9a53..8e25a5492 100644
+--- a/src/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
++++ b/src/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+@@ -5,6 +5,7 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ 
+ #include <algorithm>
++#include <bit>
+ #include <utility>
+ #include <vector>
+ 
+@@ -27,6 +28,8 @@ using namespace Common::Literals;
+ 
+ // Maximum potential alignment of a Vulkan buffer
+ constexpr VkDeviceSize MAX_ALIGNMENT = 256;
++// Buffers larger than the stream buffer are rounded up to this
++constexpr VkDeviceSize LARGE_BUFFER_GRANULARITY = 1_MiB;
+ 
+ // Stream buffer size in bytes
+ // *NIX drivers are more sensitive to increased buffers for streaming.
+@@ -183,8 +186,8 @@ std::optional<StagingBufferRef> StagingBufferPool::TryGetReservedBuffer(size_t s
+                                                                         bool deferred) {
+     StagingBuffers& cache_level = GetCache(usage)[Common::Log2Ceil(size)];
+ 
+-    const auto is_free = [this](const StagingBuffer& entry) {
+-        return !entry.deferred && scheduler.IsFree(entry.tick);
++    const auto is_free = [this, size](const StagingBuffer& entry) {
++        return entry.size >= size && !entry.deferred && scheduler.IsFree(entry.tick);
+     };
+     auto& entries = cache_level.entries;
+     const auto hint_it = entries.begin() + cache_level.iterate_index;
+@@ -204,11 +207,16 @@ std::optional<StagingBufferRef> StagingBufferPool::TryGetReservedBuffer(size_t s
+ 
+ StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage usage, bool deferred) {
+     auto const log2_size = Common::Log2Ceil<u32>(u32(size));
++    const bool is_large = size > MAX_STREAM_BUFFER_SIZE;
++    if (is_large) {
++        ReleaseLargeUploads();
++    }
+     VkBufferCreateInfo buffer_ci = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+         .pNext = nullptr,
+         .flags = 0,
+-        .size = 1ULL << log2_size,
++        // The next power of two can waste hundreds of megabytes in a large buffer
++        .size = is_large ? Common::AlignUp(size, LARGE_BUFFER_GRANULARITY) : 1ULL << log2_size,
+         .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                  VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+@@ -234,6 +242,7 @@ StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage
+             : VkDeviceAddress{};
+     StagingBuffer& entry = GetCache(usage)[log2_size].entries.emplace_back(StagingBuffer{
+         .buffer = std::move(buffer),
++        .size = buffer_ci.size,
+         .device_address = buffer_address,
+         .mapped_span = mapped_span,
+         .usage = usage,
+@@ -263,6 +272,12 @@ void StagingBufferPool::ReleaseCache(MemoryUsage usage) {
+     ReleaseLevel(GetCache(usage), current_delete_level);
+ }
+ 
++void StagingBufferPool::ReleaseLargeUploads() {
++    for (size_t level = std::bit_width(MAX_STREAM_BUFFER_SIZE); level < NUM_LEVELS; ++level) {
++        ReleaseLevel(upload_cache, level);
++    }
++}
++
+ void StagingBufferPool::ReleaseLevel(StagingBuffersCache& cache, size_t log2) {
+     constexpr size_t deletions_per_tick = 16;
+     auto& staging = cache[log2];
+diff --git a/src/video_core/renderer_vulkan/vk_staging_buffer_pool.h b/src/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+index 6d967abb4..3efc055b7 100644
+--- a/src/video_core/renderer_vulkan/vk_staging_buffer_pool.h
++++ b/src/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+@@ -54,6 +54,7 @@ private:
+ 
+     struct StagingBuffer {
+         vk::Buffer buffer;
++        VkDeviceSize size;
+         VkDeviceAddress device_address;
+         std::span<u8> mapped_span;
+         MemoryUsage usage;
+@@ -99,6 +100,9 @@ private:
+ 
+     void ReleaseCache(MemoryUsage usage);
+ 
++    /// Frees the large uploads the GPU is done with, instead of waiting for their turn.
++    void ReleaseLargeUploads();
++
+     void ReleaseLevel(StagingBuffersCache& cache, size_t log2);
+     size_t Region(size_t iter) const noexcept {
+         return iter / region_size;
+-- 
+2.43.0
+

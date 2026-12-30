@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: brickframe <brickframe@eden-emu.dev>
+Date: Fri, 25 Dec 2026 16:21:02 +0100
+Subject: [PATCH 29/31] stub LoadOpenContext (#5068)
+
+- [x] I have read and followed the [Contribution Guidelines](https://git.eden-emu.dev/eden-emu/eden/src/branch/master/CONTRIBUTING.md#code-contributions).
+- [x] I have read and followed the [Coding Guidelines](https://git.eden-emu.dev/eden-emu/eden/src/branch/master/docs/policies/Coding.md) to the best of my ability.
+- [x] I have read and followed the [website policy](https://git.eden-emu.dev/eden-emu/site-policy).
+- [x] I affirm that the content of this pull request body was written and submitted entirely by me, in my own words, and not by an AI agent or LLM.
+- [ ] I affirm that I did not read any of this, and understand that my pull request will be closed if I check this box.
+- [x] I affirm that, by submitting this pull request, I am responsible for all of the changes contained within these commits.
+
+-------------------
+Problem:
+Missing in Eden: acc:u0 130 LoadOpenContext is not implemented.
+A user reports that EA FC 26 closes with Play Offline.
+
+Solution:
+LoadOpenContext now returns IManagerForApplication, the same as GetBaasAccountManagerForApplication.
+yuzu and Ryujinx do it the same way.
+
+Test:
+- On my own homebrew test, Windows 11, calls LoadOpenContext
+- master: returns an error and no object, 2 of 2
+- PR: returns the object, and GetAccountId on it works, 2 of 2
+- I don't have EA FC 26, so not tested in that game
+
+Assisted-by: Claude Opus 5.6 (analysis, code, testing and checks).
+
+Co-authored-by: brickframe <brickframe@noreply.localhost>
+Reviewed-on: https://git.eden-emu.dev/eden-emu/eden/pulls/5068
+Reviewed-by: Pavel Barabanov <pavelbarabanov94@gmail.com>
+
+(cherry picked from Eden commit 51512a34c7fc86b339ff914ff6eebd2b318f9d30)
+---
+ src/core/hle/service/acc/acc.cpp | 12 +++++++++++-
+ src/core/hle/service/acc/acc.h   |  1 +
+ 2 files changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/src/core/hle/service/acc/acc.cpp b/src/core/hle/service/acc/acc.cpp
+index a2a646083..7397f7ace 100644
+--- a/src/core/hle/service/acc/acc.cpp
++++ b/src/core/hle/service/acc/acc.cpp
+@@ -1137,6 +1137,16 @@ void Module::Interface::ListOpenContextStoredUsers(HLERequestContext& ctx) {
+     rb.Push(ResultSuccess);
+ }
+ 
++void Module::Interface::LoadOpenContext(HLERequestContext& ctx) {
++    IPC::RequestParser rp{ctx};
++    const auto user_id = rp.PopRaw<Common::UUID>();
++    LOG_WARNING(Service_ACC, "(STUBBED) called, user_id={}", user_id.FormattedString());
++
++    IPC::ResponseBuilder rb{ctx, 2, 0, 1};
++    rb.Push(ResultSuccess);
++    rb.PushIpcInterface<IManagerForApplication>(ctx, system, profile_manager);
++}
++
+ void Module::Interface::StoreSaveDataThumbnailApplication(HLERequestContext& ctx) {
+     IPC::RequestParser rp{ctx};
+     const auto uuid = rp.PopRaw<Common::UUID>();
+@@ -1378,7 +1388,7 @@ public:
+             {110, &ACC_U0::StoreSaveDataThumbnailApplication, "StoreSaveDataThumbnail"},
+             {111, nullptr, "ClearSaveDataThumbnail"},
+             {120, nullptr, "CreateGuestLoginRequest"},
+-            {130, nullptr, "LoadOpenContext"}, // 5.0.0+
++            {130, &ACC_U0::LoadOpenContext, "LoadOpenContext"}, // 5.0.0+
+             {131, &ACC_U0::ListOpenContextStoredUsers, "ListOpenContextStoredUsers"}, // 6.0.0+
+             {140, &ACC_U0::InitializeApplicationInfoRestricted, "InitializeApplicationInfoRestricted"}, // 6.0.0+
+             {141, &ACC_U0::ListQualifiedUsers, "ListQualifiedUsers"}, // 6.0.0+
+diff --git a/src/core/hle/service/acc/acc.h b/src/core/hle/service/acc/acc.h
+index 16345bd3f..abd52c371 100644
+--- a/src/core/hle/service/acc/acc.h
++++ b/src/core/hle/service/acc/acc.h
+@@ -45,6 +45,7 @@ public:
+         void GetBaasAccountAdministrator(HLERequestContext &ctx);
+         void ListQualifiedUsers(HLERequestContext& ctx);
+         void ListOpenContextStoredUsers(HLERequestContext& ctx);
++        void LoadOpenContext(HLERequestContext& ctx);
+         void StoreSaveDataThumbnailApplication(HLERequestContext& ctx);
+         void GetBaasAccountManagerForSystemService(HLERequestContext& ctx);
+         void StoreSaveDataThumbnailSystem(HLERequestContext& ctx);
+-- 
+2.43.0
+
